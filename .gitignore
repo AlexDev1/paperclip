@@ -62,6 +62,7 @@ diagnostics/
 
 # Personal agent instructions
 /AGENTS.local.md
+/graphify-out/
 
 # Doc maintenance cursor
 .doc-review-cursor

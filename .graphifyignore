@@ -1,0 +1,10 @@
+# Keep the local index focused on application and infrastructure source.
+/tests/
+/ui/storybook/
+__tests__/
+__fixtures__/
+__snapshots__/
+fixtures/
+*.test.*
+*.spec.*
+*.stories.*
