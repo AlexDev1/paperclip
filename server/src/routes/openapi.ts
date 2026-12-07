@@ -5003,7 +5003,7 @@ registry.registerPath({
   method: "get",
   path: "/api/issues/{id}/implementation-authority",
   tags: ["issues"],
-  summary: "Read the implementation authority for the active issue run",
+  summary: "Read approved implementation authority",
   description: "Requires the current agent run token and checkout. Returns the exact current plan revision approved for implementation by this assignee.",
   request: {
     params: z.object({ id: z.string().uuid() }),

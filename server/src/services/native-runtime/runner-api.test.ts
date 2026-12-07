@@ -264,6 +264,11 @@ describe("runner API catalog", () => {
     expect(searchRunnerApi({ query: "for an the" }).results).toEqual([]);
   });
 
+  it("finds the implementation authority by the approved plan action", () => {
+    expect(searchRunnerApi({ query: "read approved implementation authority" }).results[0]?.operationId)
+      .toBe("GET /api/issues/{id}/implementation-authority");
+  });
+
   it("ranks natural language, explains dedicated alternatives, and supports exact lookup", () => {
     expect(
       searchRunnerApi({ query: "create project" }).results.map(
