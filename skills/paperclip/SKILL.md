@@ -761,6 +761,10 @@ If you're asked to make a plan, _do not mark the issue as done_. When the plan i
 
 If the plan needs explicit approval before implementation, update the `plan` document, create a `request_confirmation` issue-thread interaction bound to the latest plan revision, then update the source issue to `in_review` with a comment that links the plan and names the pending confirmation. This is a deliberate waiting path, not an abandoned productive run. Wait for acceptance before creating implementation subtasks. See `references/api-reference.md` for the interaction payload.
 
+To request implementation of this task, use the exact `plan` target and set `payload.implementationHandoff.assigneeAgentId`. Select the recipient from the Paperclip project and leave the issue in review. The owner's confirmation on the card is the implementation approval. Paperclip records it and assigns and schedules the agent against that plan revision. Use the original issue for status, dependencies, and checkout. For projects that use Paperclip for execution authority, the transfer requires no separate claim or receipt file.
+
+Follow the project instructions when the repository has a validator for Paperclip execution authority. Put the required task and repository plan binding in the `plan` document before requesting approval. The assignee uses the checkout in the run that received the handoff, then runs the repository validator with the normal Paperclip run environment.
+
 When asked to convert a plan into executable Paperclip tasks — depth, assignment, dependencies, parallelization — use the companion skill `paperclip-converting-plans-to-tasks`.
 
 Recommended API flow:

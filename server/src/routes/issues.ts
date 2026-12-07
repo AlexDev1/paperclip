@@ -26,6 +26,7 @@ import { listIssueStatusBlockerAttention } from "../services/issue-status-presen
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
+import { enqueueWake as enqueueNativeStatusWake } from "../services/native-runtime/status-decision-committer.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
 import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../services/chat-completion-delivery.js";
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
@@ -92,6 +93,7 @@ import {
   channels,
   companyMemberships,
   documents,
+  documentRevisions,
   executionWorkspaces,
   heartbeatRuns,
   issueApprovals,
@@ -445,7 +447,7 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { resolveSelectedSuggestedTasks, type InteractionResolutionMutationOptions } from "../services/issue-thread-interactions.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -5313,9 +5315,10 @@ export function issueRoutes(
     req: Request,
     companyId: string,
     assignmentScope?: TaskAssignmentAuthorizationScope,
+    authorization = access,
   ) {
     assertCompanyAccess(req, companyId);
-    const decision = await access.decide({
+    const decision = await authorization.decide({
       actor: req.actor,
       action: "tasks:assign",
       resource: {
@@ -9525,6 +9528,126 @@ export function issueRoutes(
       details: { name: removed.name, color: removed.color },
     });
     res.json(removed);
+  });
+
+  router.get("/issues/:id/implementation-authority", async (req, res) => {
+    const issueId = req.params.id as string;
+    const requestedRunId = typeof req.query.runId === "string" ? req.query.runId.trim() : "";
+    if (req.actor.type !== "agent" || req.actor.source !== "agent_jwt" || !req.actor.agentId || !req.actor.runId
+      || requestedRunId !== req.actor.runId || !isUuidLike(requestedRunId)) {
+      res.status(403).json({ error: "A matching authenticated agent run is required" });
+      return;
+    }
+    if (!isUuidLike(issueId)) {
+      res.status(404).json({ error: "Implementation authority not found" });
+      return;
+    }
+
+    const [issue] = await db.select({
+      id: issueRows.id,
+      companyId: issueRows.companyId,
+      projectId: issueRows.projectId,
+      assigneeAgentId: issueRows.assigneeAgentId,
+      executionRunId: issueRows.executionRunId,
+    }).from(issueRows).where(eq(issueRows.id, issueId)).limit(1);
+    if (!issue || issue.assigneeAgentId !== req.actor.agentId || issue.executionRunId !== requestedRunId) {
+      res.status(404).json({ error: "Implementation authority not found" });
+      return;
+    }
+
+    const [run] = await db.select({
+      id: heartbeatRuns.id,
+      issueId: heartbeatRuns.issueId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      agentId: heartbeatRuns.agentId,
+      status: heartbeatRuns.status,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, requestedRunId),
+      eq(heartbeatRuns.companyId, issue.companyId),
+      eq(heartbeatRuns.agentId, req.actor.agentId),
+      eq(heartbeatRuns.status, "running"),
+    )).limit(1);
+    if (!run || (run.issueId !== issue.id && run.nativeIssueId !== issue.id)) {
+      res.status(404).json({ error: "Implementation authority not found" });
+      return;
+    }
+
+    const planReview = readObject(readObject(run.contextSnapshot).planReviewInteraction);
+    const acceptedTarget = readObject(planReview.acceptedTargetRevision);
+    const interactionId = readNonEmptyString(planReview.id);
+    const acceptedPlanId = readNonEmptyString(acceptedTarget.documentId);
+    const planRevisionId = readNonEmptyString(acceptedTarget.revisionId);
+    const assignment = readObject(planReview.assignment);
+    if (planReview.implementationHandoff !== true || !interactionId || !planRevisionId
+      || readNonEmptyString(assignment.projectId) !== (issue.projectId ?? null)) {
+      res.status(404).json({ error: "Implementation authority not found" });
+      return;
+    }
+
+    const [interaction] = await db.select({
+      id: issueThreadInteractions.id,
+      payload: issueThreadInteractions.payload,
+      result: issueThreadInteractions.result,
+      resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+    }).from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.id, interactionId),
+      eq(issueThreadInteractions.companyId, issue.companyId),
+      eq(issueThreadInteractions.issueId, issue.id),
+      eq(issueThreadInteractions.kind, "request_confirmation"),
+      eq(issueThreadInteractions.status, "accepted"),
+    )).limit(1);
+    const handoff = readObject(readObject(interaction?.payload).implementationHandoff);
+    const target = readPlanConfirmationTargetForIssue(interaction?.payload, issue.id);
+    const result = readObject(interaction?.result);
+    if (!interaction?.resolvedByUserId || result.outcome !== "accepted"
+      || handoff.assigneeAgentId !== req.actor.agentId || !target
+      || (acceptedPlanId && target.documentId !== acceptedPlanId) || target.revisionId !== planRevisionId) {
+      res.status(404).json({ error: "Implementation authority not found" });
+      return;
+    }
+
+    const [plan] = await db.select({
+      id: issueDocuments.documentId,
+      latestRevisionId: documents.latestRevisionId,
+      body: documentRevisions.body,
+      revisionNumber: documentRevisions.revisionNumber,
+    }).from(issueDocuments)
+      .innerJoin(documents, and(
+        eq(documents.id, issueDocuments.documentId),
+        eq(documents.companyId, issueDocuments.companyId),
+      ))
+      .innerJoin(documentRevisions, and(
+        eq(documentRevisions.documentId, documents.id),
+        eq(documentRevisions.id, documents.latestRevisionId),
+        eq(documentRevisions.companyId, documents.companyId),
+      ))
+      .where(and(
+        eq(issueDocuments.companyId, issue.companyId),
+        eq(issueDocuments.issueId, issue.id),
+        eq(issueDocuments.key, "plan"),
+        acceptedPlanId ? eq(issueDocuments.documentId, acceptedPlanId) : undefined,
+        eq(documents.latestRevisionId, planRevisionId),
+      )).limit(1);
+    if (!plan) {
+      res.status(409).json({ error: "The approved plan revision is no longer current" });
+      return;
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      schema: "paperclip.execution-authority/v1",
+      issueId: issue.id,
+      runId: run.id,
+      assigneeAgentId: run.agentId,
+      interactionId: interaction.id,
+      projectId: issue.projectId,
+      planId: plan.id,
+      planRevisionId,
+      planRevision: plan.revisionNumber,
+      planDigest: createHash("sha256").update(plan.body, "utf8").digest("hex"),
+      planBody: plan.body,
+    });
   });
 
   router.get("/issues/:id/runner-goal", async (req, res) => {
@@ -18825,6 +18948,8 @@ export function issueRoutes(
         throw unprocessable(
           "Remembered permission is only supported for tool reviews",
         );
+      const handoff = current.kind === "request_confirmation" ? current.payload.implementationHandoff : undefined;
+      if (handoff) assertBoard(req);
       // Who the card was for, read before the answer (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
         db,
@@ -18832,6 +18957,64 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
+      const resolutionOptions: [InteractionResolutionMutationOptions] | [] = handoff ? [{
+          beforeResolveInTransaction: async (tx) => {
+            const [lockedIssue] = await tx.select({
+              projectId: issueRows.projectId,
+              parentId: issueRows.parentId,
+            }).from(issueRows).where(and(
+              eq(issueRows.companyId, issue.companyId),
+              eq(issueRows.id, issue.id),
+            )).for("update");
+            if (!lockedIssue) throw notFound("Issue not found");
+            await assertCanAssignTasks(req, issue.companyId, {
+              issueId: issue.id,
+              projectId: lockedIssue.projectId,
+              parentIssueId: lockedIssue.parentId,
+              assigneeAgentId: handoff.assigneeAgentId,
+              assigneeUserId: null,
+            }, accessService(tx as unknown as Db));
+          },
+          afterResolveInTransaction: async (tx, interaction) => {
+            const target = readPlanConfirmationTargetForIssue(interaction.payload, issue.id);
+            if (!target) throw conflict("Implementation handoff requires an exact plan revision");
+            const [assignment] = await tx.select({
+              statusVersion: issueRows.statusVersion,
+              projectId: issueRows.projectId,
+            }).from(issueRows).where(and(
+              eq(issueRows.companyId, issue.companyId),
+              eq(issueRows.id, issue.id),
+            )).limit(1);
+            if (!assignment) throw notFound("Issue not found");
+            const context = {
+              interactionId: interaction.id,
+              interactionKind: interaction.kind,
+              interactionStatus: interaction.status,
+              planReviewInteraction: {
+                id: interaction.id,
+                kind: interaction.kind,
+                status: interaction.status,
+                target,
+                acceptedTargetRevision: target,
+                implementationHandoff: true,
+                assignment,
+                result: readConfirmationResultForWake(interaction.result),
+              },
+              forceFreshSession: true,
+              workspaceRefreshReason: "accepted_plan_confirmation",
+            };
+            await enqueueNativeStatusWake({
+              tx: tx as unknown as Db,
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId: handoff.assigneeAgentId,
+              reason: "issue_commented",
+              idempotencyKey: `implementation-handoff:${interaction.id}`,
+              payload: context,
+              contextSnapshot: context,
+            });
+          },
+      }] : [];
       const { interaction, createdIssues, continuationIssue } =
         await interactionSvc.acceptInteraction(issue, interactionId, req.body, {
           agentId: actor.agentId,
@@ -18840,7 +19023,8 @@ export function issueRoutes(
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           suggestedTaskEffectsAuthorized,
-        });
+          ...(handoff ? { implementationHandoffBoardAction: true } : {}),
+        }, ...resolutionOptions);
       const toolAction =
         interaction.payload && typeof interaction.payload === "object"
           ? (
@@ -19088,18 +19272,20 @@ export function issueRoutes(
         interaction.status === "accepted" &&
         acceptedPlanTarget?.issueId === issue.id &&
         acceptedPlanTarget.key === "plan";
-      await queueResolvedInteractionContinuationWakeup({
-        db,
-        heartbeat,
-        issue: { ...continuationWakeIssue, companyId: issue.companyId },
-        interaction: continuationInteraction,
-        actor,
-        source: "issue.interaction.accept",
-        forceFreshSession: acceptedPlanConfirmation,
-        workspaceRefreshReason: acceptedPlanConfirmation
-          ? "accepted_plan_confirmation"
-          : null,
-      });
+      if (!handoff) {
+        await queueResolvedInteractionContinuationWakeup({
+          db,
+          heartbeat,
+          issue: { ...continuationWakeIssue, companyId: issue.companyId },
+          interaction: continuationInteraction,
+          actor,
+          source: "issue.interaction.accept",
+          forceFreshSession: acceptedPlanConfirmation,
+          workspaceRefreshReason: acceptedPlanConfirmation
+            ? "accepted_plan_confirmation"
+            : null,
+        });
+      }
 
       res.json(continuationInteraction);
     },
@@ -19172,6 +19358,9 @@ export function issueRoutes(
           userId: actor.actorType === "user" ? actor.actorId : null,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
+          ...(actor.actorType === "user" && current.kind === "request_confirmation" && current.payload.implementationHandoff
+            ? { implementationHandoffBoardAction: true }
+            : {}),
         },
       );
 

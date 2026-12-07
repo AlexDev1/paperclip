@@ -3266,6 +3266,139 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     });
   });
 
+  it("hands an accepted exact plan to its proposed implementation agent", async () => {
+    const { companyId, goalId, issueId } = await seedConfirmationIssue("Plan implementation handoff");
+    const plannerId = randomUUID();
+    const implementerId = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(plannerId, companyId, "Plan owner", "engineer"),
+      activeCodexAgentRow(implementerId, companyId, "Implementation engineer", "engineer"),
+    ]);
+    await db.update(issues).set({ status: "in_review", workMode: "planning", assigneeAgentId: plannerId })
+      .where(eq(issues.id, issueId));
+    const target = await attachPlanDocument(companyId, issueId);
+    const created = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      resolverPolicy: "anyone",
+      continuationPolicy: "wake_assignee",
+      payload: { version: 1, prompt: "Agent supplied text must be replaced", target,
+        implementationHandoff: { assigneeAgentId: implementerId } },
+    }, { agentId: plannerId });
+
+    expect(created).toMatchObject({
+      resolverPolicy: "human_only",
+      continuationPolicy: "wake_assignee_on_accept",
+      payload: {
+        prompt: "Approve this plan and hand implementation to Implementation engineer?",
+        supersedeOnUserComment: false,
+        implementationHandoff: { assigneeAgentId: implementerId },
+      },
+    });
+    const accepted = await interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), created.id, {}, {
+      userId: "local-board", implementationHandoffBoardAction: true,
+    });
+    expect(accepted.continuationIssue).toEqual({
+      id: issueId, assigneeAgentId: implementerId, assigneeUserId: null,
+      status: "todo", workMode: "standard",
+    });
+    await expect(db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]))
+      .resolves.toMatchObject({ assigneeAgentId: implementerId, status: "todo", workMode: "standard" });
+  });
+
+  it("rejects plan handoffs without a direct board decision capability", async () => {
+    const { companyId, goalId, issueId } = await seedConfirmationIssue("Direct plan approval only");
+    const plannerId = randomUUID();
+    const implementerId = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(plannerId, companyId, "Plan owner", "engineer"),
+      activeCodexAgentRow(implementerId, companyId, "Implementation engineer", "engineer"),
+    ]);
+    await db.update(issues).set({ status: "in_review", workMode: "planning", assigneeAgentId: plannerId })
+      .where(eq(issues.id, issueId));
+    const target = await attachPlanDocument(companyId, issueId);
+    const created = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      payload: { version: 1, prompt: "Approve?", target, implementationHandoff: { assigneeAgentId: implementerId } },
+    }, { agentId: plannerId });
+
+    await expect(interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), created.id, {}, {
+      userId: "local-board",
+    })).rejects.toMatchObject({ status: 403 });
+    await expect(interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), created.id, {}, {
+      agentId: plannerId, runId: randomUUID(), implementationHandoffBoardAction: true,
+    })).rejects.toMatchObject({ status: 403 });
+    await expect(interactionsSvc.getById(created.id)).resolves.toMatchObject({ status: "pending" });
+  });
+
+  it("keeps an implementation handoff pending when a checkout is still held", async () => {
+    const { companyId, goalId, issueId } = await seedConfirmationIssue("Do not transfer an active checkout");
+    const plannerId = randomUUID();
+    const implementerId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(plannerId, companyId, "Plan owner", "engineer"),
+      activeCodexAgentRow(implementerId, companyId, "Implementation engineer", "engineer"),
+    ]);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: plannerId,
+      invocationSource: "manual", status: "running", startedAt: new Date() });
+    await db.update(issues).set({ status: "in_review", workMode: "planning", assigneeAgentId: plannerId,
+      executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const target = await attachPlanDocument(companyId, issueId);
+    const created = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      payload: { version: 1, prompt: "Approve?", target, implementationHandoff: { assigneeAgentId: implementerId } },
+    }, { agentId: plannerId });
+
+    await expect(interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), created.id, {}, {
+      userId: "local-board", implementationHandoffBoardAction: true,
+    })).rejects.toMatchObject({ status: 409 });
+    await expect(interactionsSvc.getById(created.id)).resolves.toMatchObject({ status: "pending" });
+    await expect(db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]))
+      .resolves.toMatchObject({ assigneeAgentId: plannerId, checkoutRunId: runId, executionRunId: runId });
+  });
+
+  it("rejects a handoff if the proposed agent becomes paused before acceptance", async () => {
+    const { companyId, goalId, issueId } = await seedConfirmationIssue("Recheck handoff agent state");
+    const plannerId = randomUUID();
+    const implementerId = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(plannerId, companyId, "Plan owner", "engineer"),
+      activeCodexAgentRow(implementerId, companyId, "Implementation engineer", "engineer"),
+    ]);
+    await db.update(issues).set({ status: "in_review", workMode: "planning", assigneeAgentId: plannerId })
+      .where(eq(issues.id, issueId));
+    const target = await attachPlanDocument(companyId, issueId);
+    const created = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      payload: { version: 1, prompt: "Approve?", target, implementationHandoff: { assigneeAgentId: implementerId } },
+    }, { agentId: plannerId });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, implementerId));
+
+    await expect(interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), created.id, {}, {
+      userId: "local-board", implementationHandoffBoardAction: true,
+    })).rejects.toMatchObject({ status: 409 });
+    await expect(interactionsSvc.getById(created.id)).resolves.toMatchObject({ status: "pending" });
+  });
+
+  it("does not offer implementation handoff to an agent that disables on-demand wakes", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Handoff recipient wake policy");
+    const plannerId = randomUUID();
+    const implementerId = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(plannerId, companyId, "Plan owner", "engineer"),
+      { ...activeCodexAgentRow(implementerId, companyId, "Implementation engineer", "engineer"),
+        runtimeConfig: { heartbeat: { wakeOnDemand: false } } },
+    ]);
+    await db.update(issues).set({ status: "in_review", workMode: "planning", assigneeAgentId: plannerId })
+      .where(eq(issues.id, issueId));
+    const target = await attachPlanDocument(companyId, issueId);
+
+    await expect(interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      payload: { version: 1, prompt: "Approve?", target, implementationHandoff: { assigneeAgentId: implementerId } },
+    }, { agentId: plannerId })).rejects.toMatchObject({ status: 422 });
+  });
+
   it("keeps Plan mode for non-plan and checkbox confirmations", async () => {
     const { companyId, goalId, issueId } = await seedConfirmationIssue("Do not auto-transition other confirmations");
     const agentId = randomUUID();

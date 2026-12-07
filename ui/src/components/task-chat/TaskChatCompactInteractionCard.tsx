@@ -934,6 +934,8 @@ function ConfirmationCard({
   const isPlanConfirmation =
     interaction.payload.target?.type === "issue_document" &&
     interaction.payload.target.key === "plan";
+  const showImplementationHandoff = Boolean(interaction.payload.implementationHandoff) &&
+    interaction.status === "pending" && !rejecting;
   const collectsRejectReason = Boolean(
     isPlanConfirmation ||
     interaction.payload.rejectRequiresReason ||
@@ -975,12 +977,15 @@ function ConfirmationCard({
 
   return (
     <div>
+      {showImplementationHandoff ? (
+        <p className="mb-2 text-sm leading-5 text-foreground">{interaction.payload.prompt}</p>
+      ) : null}
       {isPlanConfirmation && showPlanPreview ? (
         <PlanReviewPreview
           interaction={interaction}
           planDocument={planDocument}
         />
-      ) : isPlanConfirmation && rejecting ? null : (
+      ) : isPlanConfirmation && (rejecting || showImplementationHandoff) ? null : (
         <div className="space-y-2">
           <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="reference">
             {isPlanConfirmation
