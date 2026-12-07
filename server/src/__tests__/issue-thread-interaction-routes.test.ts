@@ -1192,13 +1192,17 @@ describe("issue thread interaction routes", () => {
     expect(response.status).toBe(403);
   });
 
-  it.each([true, false])("reads the approved plan only while its revision is current (%s)", async current => {
+  it.each([
+    { checkoutRunId: RUN_1, current: true, status: 200 },
+    { checkoutRunId: RUN_1, current: false, status: 409 },
+    { checkoutRunId: null, current: true, status: 404 },
+  ])("reads the approved plan only after checkout and while current ($status)", async ({ checkoutRunId, current, status }) => {
     const target = { type: "issue_document", key: "plan", issueId: ISSUE_ID, revisionId: RUN_1, revisionNumber: 2 };
     const interactionId = "handoff-confirmation";
     const payload = { target, implementationHandoff: { assigneeAgentId: ASSIGNEE_AGENT_ID } };
     const body = "Implement the approved plan.";
     const rows = [
-      [{ id: ISSUE_ID, companyId: "company-1", projectId: null, assigneeAgentId: ASSIGNEE_AGENT_ID, executionRunId: RUN_1 }],
+      [{ id: ISSUE_ID, companyId: "company-1", projectId: null, assigneeAgentId: ASSIGNEE_AGENT_ID, checkoutRunId, executionRunId: RUN_1 }],
       [{ id: RUN_1, issueId: ISSUE_ID, agentId: ASSIGNEE_AGENT_ID, status: "running", contextSnapshot: {
         planReviewInteraction: { id: interactionId, implementationHandoff: true, assignment: { projectId: null }, acceptedTargetRevision: target },
       } }],
@@ -1217,8 +1221,8 @@ describe("issue thread interaction routes", () => {
       companyId: "company-1", runId: RUN_1,
     })).get(`/api/issues/${ISSUE_ID}/implementation-authority?runId=${RUN_1}`);
 
-    expect(response.status).toBe(current ? 200 : 409);
-    if (current) {
+    expect(response.status).toBe(status);
+    if (status === 200) {
       expect(response.body).toMatchObject({
         schema: "paperclip.execution-authority/v1", issueId: ISSUE_ID, runId: RUN_1,
         assigneeAgentId: ASSIGNEE_AGENT_ID, interactionId, planRevisionId: RUN_1, planBody: body,

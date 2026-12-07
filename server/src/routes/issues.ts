@@ -9548,9 +9548,11 @@ export function issueRoutes(
       companyId: issueRows.companyId,
       projectId: issueRows.projectId,
       assigneeAgentId: issueRows.assigneeAgentId,
+      checkoutRunId: issueRows.checkoutRunId,
       executionRunId: issueRows.executionRunId,
     }).from(issueRows).where(eq(issueRows.id, issueId)).limit(1);
-    if (!issue || issue.assigneeAgentId !== req.actor.agentId || issue.executionRunId !== requestedRunId) {
+    if (!issue || issue.assigneeAgentId !== req.actor.agentId
+      || issue.checkoutRunId !== requestedRunId || issue.executionRunId !== requestedRunId) {
       res.status(404).json({ error: "Implementation authority not found" });
       return;
     }
