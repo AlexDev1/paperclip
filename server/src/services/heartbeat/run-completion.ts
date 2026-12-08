@@ -40,7 +40,8 @@ import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
-import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
+  WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
@@ -1736,7 +1737,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const pluginWorkerUnavailableFailure = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findPluginWorkerUnavailableError(outerErr) : null;
     // Retryable pre-dispatch workspace storage failures (`storage_pending` and
-    // `remote_incomplete`) retry the same workspace within the bootstrap budget.
+    // `remote_incomplete`) retry the same workspace within the bootstrap budget;
+    // an updating runtime (`runtime_updating`) waits in its own lane.
     const workspaceStorageRetryCode = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null
       ? findRetryableWorkspaceStorageSetupCode(outerErr) : null;
@@ -1791,6 +1793,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && reusableSandboxResumeFailure.providerOutage;
     // Retryable pre-dispatch workspace storage failures are reported only when no bounded retry owns them.
     const workspaceStorageRetry = WORKSPACE_STORAGE_RETRY_CODES.has(setupFailureErrorCode);
+    const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
     const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
     // A wrapped query error hides its driver cause (for example
@@ -1884,6 +1887,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(reviewedChatBindingNotReady ? { reviewedChatRetry: "pending" as const } : {}),
       ...(sandboxResumeOutage ? { sandboxResumeRetry: "pending" as const } : {}),
       ...(workspaceStorageRetry ? { workspaceStorageRetry: "pending" as const } : {}),
+      ...(repositoryCatalogRetry ? { repositoryCatalogRetry: "pending" as const } : {}),
     }, { setupFailure: true }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     if (!setupFailureWrite.updated) {
@@ -1976,7 +1980,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
               : livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
                 ? scheduleBoundedRetryForRun(livenessRun, failedAgent, STORAGE_UNAVAILABLE_RETRY)
-                : scheduleBoundedRetryForRun(livenessRun, failedAgent)
+                : livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
+                  ? scheduleBoundedRetryForRun(livenessRun, failedAgent, WORKSPACE_RUNTIME_UPDATING_RETRY)
+                  : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
               ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
           ).catch((retryError) => {
@@ -2018,14 +2024,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       );
     }
     // This path owned the failed-status write, which deferred the report.
-    const deferredReportRun = (reviewedChatBindingNotReady || sandboxResumeOutage || workspaceStorageRetry) && setupFailureWrite.updated
-      ? failedRun ?? setupFailureWrite.run : null;
+    const deferredReportRun = (reviewedChatBindingNotReady || sandboxResumeOutage || workspaceStorageRetry || repositoryCatalogRetry)
+      && setupFailureWrite.updated ? failedRun ?? setupFailureWrite.run : null;
     if (deferredReportRun) {
       const retryDecision = setupRetryScheduled ? "scheduled" as const : "not_scheduled" as const;
       void reportRunFailure(db, deferredReportRun, { error: outerErr, phase: "setup", secretValues: readFailureReportSecrets(),
         ...(reviewedChatBindingNotReady ? { reviewedChatRetry: retryDecision }
           : workspaceStorageRetry ? { workspaceStorageRetry: retryDecision }
-            : { sandboxResumeRetry: retryDecision }) });
+            : repositoryCatalogRetry ? { repositoryCatalogRetry: retryDecision }
+              : { sandboxResumeRetry: retryDecision }) });
     }
     // Ensure the agent is not left stuck in "running" if the setup-failure
     // path owned the terminal transition. If another path already finalized

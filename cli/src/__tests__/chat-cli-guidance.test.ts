@@ -68,6 +68,7 @@ describe("chat CLI guidance", () => {
 
   it("names only commands, arguments and flags this CLI supports", () => {
     for (const command of commands) expect(command.error, command.path).toBeUndefined();
+    expect(resolve(program, "issue create --project-id <projectId> --title <title>").error).toBeUndefined();
   });
 
   it("detects an invented command or flag", () => {
