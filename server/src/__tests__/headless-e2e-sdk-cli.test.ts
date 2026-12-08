@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   createDb,
   getEmbeddedPostgresTestSupport,
@@ -305,202 +305,279 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(guardWhoami.agentName).toBe("guard");
   }, 90_000);
 
-  it("drives `pc` CLI persona including `tasks run` lease wrapper end-to-end", async () => {
-    const cliEnv = {
-      ...process.env,
-      HOME: tempHomeDir,
-      PAPERCLIP_HOME: path.join(tempHomeDir, ".paperclip"),
-      PAPERCLIP_API_URL: apiBase,
-      PAPERCLIP_CLI_PERSONA: "pc",
-    };
+  describe("pc CLI", () => {
+    let cliAttempt:
+      | { homeDir: string; runCli: (args: string[]) => Promise<string> }
+      | undefined;
 
-    const runCli = async (args: string[]) => {
-      const { stdout } = await execFileAsync(CLI_TSX_BIN, [CLI_ENTRY, ...args], {
-        env: cliEnv,
-        timeout: 20_000,
-      });
-      return stdout.trim();
-    };
+    beforeEach(async () => {
+      const homeDir = await mkdtemp(path.join(os.tmpdir(), "pc-headless-cli-e2e-"));
+      const cliEnv = {
+        ...process.env,
+        HOME: homeDir,
+        PAPERCLIP_HOME: path.join(homeDir, ".paperclip"),
+        PAPERCLIP_API_URL: apiBase,
+        PAPERCLIP_CLI_PERSONA: "pc",
+      };
 
-    const whoamiJson = JSON.parse(await runCli(["whoami", "--json"])) as {
-      companyPrefix: string;
-      principalType: string;
-    };
-    expect(whoamiJson.companyPrefix).toBe("PC");
-    expect(whoamiJson.principalType).toBe("local_trusted");
+      cliAttempt = {
+        homeDir,
+        runCli: async (args: string[]) => {
+          const { stdout } = await execFileAsync(CLI_TSX_BIN, [CLI_ENTRY, ...args], {
+            env: cliEnv,
+            timeout: 20_000,
+          });
+          return stdout.trim();
+        },
+      };
+    });
 
-    const posted = JSON.parse(
+    afterEach(async () => {
+      const homeDir = cliAttempt?.homeDir;
+      cliAttempt = undefined;
+      if (homeDir) {
+        await rm(homeDir, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+
+    it("drives `pc` CLI identity, posts, labels, schemas, and task lists", async () => {
+      const { homeDir, runCli } = cliAttempt!;
+      const cliRunId = path.basename(homeDir).slice(-8).toLowerCase();
+      const cliSchemaName = `cli-smoke-${cliRunId}`;
+      const tasksChannel = `cli-list-${cliRunId}`;
+      const whoamiJson = JSON.parse(await runCli(["whoami", "--json"])) as {
+        companyPrefix: string;
+        principalType: string;
+      };
+      expect(whoamiJson.companyPrefix).toBe("PC");
+      expect(whoamiJson.principalType).toBe("local_trusted");
+
+      const posted = JSON.parse(
+        await runCli([
+          "post",
+          "deploys",
+          "Deployed commit abc1234",
+          "--as",
+          "release-bot",
+          "--label",
+          "env=staging",
+          "--json",
+        ]),
+      ) as { identifier: string; channel: string; isPassivePost: boolean };
+      expect(posted.channel).toBe("deploys");
+      expect(posted.isPassivePost).toBe(true);
+
+      // Human-formatted `pc read <id>` omits `[backlog]` on passive posts and does not fail on tagLabels
+      const humanReadPost = await runCli(["read", posted.identifier]);
+      expect(humanReadPost).toContain(posted.identifier);
+      expect(humanReadPost).not.toContain("[backlog]");
+
+      // `pc channels list [prefix]`, `pc label --set --if k=null`, `pc schemas` / `get` / `create --version --schema`
+      const channelsOut = await runCli(["channels", "list", "deploys"]);
+      expect(channelsOut).toContain("#deploys");
+      const labelOut = await runCli([
+        "label",
+        posted.identifier,
+        "--set",
+        "stage=verified",
+        "--if",
+        "stage=null",
+      ]);
+      expect(labelOut).toContain("stage=verified");
       await runCli([
-        "post",
-        "deploys",
-        "Deployed commit abc1234",
+        "schemas",
+        "create",
+        cliSchemaName,
+        "--version",
+        "1",
+        "--schema",
+        '{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}',
+      ]);
+      const schemaInspect = await runCli(["schemas", "get", `${cliSchemaName}@1`]);
+      expect(schemaInspect).toContain(`${cliSchemaName}@1`);
+
+      const createdTask = JSON.parse(
+        await runCli([
+          "tasks",
+          "create",
+          tasksChannel,
+          "Execute child wrapper test",
+          "--label",
+          "suite=cli",
+          "--json",
+        ]),
+      ) as { id: string; identifier: string; status: string };
+      expect(createdTask.status).toBe("todo");
+
+      // `pc tasks` and `pc tasks list` without --channel include open channel tasks
+      const tasksDefaultOut = await runCli(["tasks"]);
+      expect(tasksDefaultOut).toContain(createdTask.identifier);
+      const tasksListOut = await runCli(["tasks", "list", "--label", "suite=cli"]);
+      expect(tasksListOut).toContain(createdTask.identifier);
+    }, 90_000);
+
+    it("drives `pc` CLI ask, approval, and schedule commands", async () => {
+      const { runCli, homeDir } = cliAttempt!;
+      const tasksChannel = `cli-approval-${path.basename(homeDir).slice(-8).toLowerCase()}`;
+      const createdTask = JSON.parse(
+        await runCli([
+          "tasks",
+          "create",
+          tasksChannel,
+          "Approve wrapper run",
+          "--label",
+          "suite=cli-approval",
+          "--json",
+        ]),
+      ) as { id: string; identifier: string; status: string };
+      expect(createdTask.status).toBe("todo");
+
+      // `pc ask --choices --human-only` + `pc approve --answer`
+      await runCli([
+        "ask",
+        createdTask.identifier,
+        "Proceed with wrapper run?",
+        "--choices",
+        "yes,no",
+        "--human-only",
         "--as",
-        "release-bot",
-        "--label",
-        "env=staging",
-        "--json",
-      ]),
-    ) as { identifier: string; channel: string; isPassivePost: boolean };
-    expect(posted.channel).toBe("deploys");
-    expect(posted.isPassivePost).toBe(true);
+        "pool-runner",
+      ]);
+      await runCli(["approve", createdTask.identifier, "--answer", "yes"]);
+      const afterApproveRead = await runCli(["read", createdTask.identifier]);
+      expect(afterApproveRead).toContain("-> yes");
 
-    // Human-formatted `pc read <id>` omits `[backlog]` on passive posts and does not fail on tagLabels
-    const humanReadPost = await runCli(["read", posted.identifier]);
-    expect(humanReadPost).toContain(posted.identifier);
-    expect(humanReadPost).not.toContain("[backlog]");
+      const schedId = await runCli([
+        "schedule",
+        "deploys",
+        "Delayed check",
+        "--in",
+        "10m",
+        "--post",
+        "-q",
+      ]);
+      const schedListOut = await runCli(["schedule", "list"]);
+      expect(schedListOut).toContain(schedId);
+      await runCli(["schedule", "cancel", schedId]);
+    }, 90_000);
 
-    // `pc channels list [prefix]`, `pc label --set --if k=null`, `pc schemas` / `get` / `create --version --schema`
-    const channelsOut = await runCli(["channels", "list", "deploys"]);
-    expect(channelsOut).toContain("#deploys");
-    const labelOut = await runCli([
-      "label",
-      posted.identifier,
-      "--set",
-      "stage=verified",
-      "--if",
-      "stage=null",
-    ]);
-    expect(labelOut).toContain("stage=verified");
-    await runCli([
-      "schemas",
-      "create",
-      "cli-smoke",
-      "--version",
-      "1",
-      "--schema",
-      '{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}',
-    ]);
-    const schemaInspect = await runCli(["schemas", "get", "cli-smoke@1"]);
-    expect(schemaInspect).toContain("cli-smoke@1");
+    it("drives `pc` CLI wait, agent identity, and the `tasks run` lease wrapper", async () => {
+      const { homeDir, runCli } = cliAttempt!;
+      const tasksChannel = `cli-wrapper-${path.basename(homeDir).slice(-8).toLowerCase()}`;
+      const posted = JSON.parse(
+        await runCli([
+          "post",
+          "deploys",
+          "Historical event before waiting",
+          "--json",
+        ]),
+      ) as { identifier: string };
 
-    const createdTask = JSON.parse(
+      const createdTask = JSON.parse(
+        await runCli([
+          "tasks",
+          "create",
+          tasksChannel,
+          "Execute child wrapper test",
+          "--label",
+          "suite=cli-run",
+          "--json",
+        ]),
+      ) as { id: string; identifier: string; status: string };
+      expect(createdTask.status).toBe("todo");
+
+      // `pc wait` WITHOUT --after ignores historical `posted` in #deploys and blocks for the next new event!
+      const livePoster = paperclip({ apiBase, homeDir }).as("cron-bot");
+      let waitRequestSeen = false;
+      let notifyWaitRequest: (() => void) | null = null;
+      const waitRequestArrived = new Promise<void>((resolve) => {
+        notifyWaitRequest = resolve;
+      });
+      const onServerRequest = (req: IncomingMessage) => {
+        if (!waitRequestSeen && req.url?.includes("/events/wait")) {
+          waitRequestSeen = true;
+          notifyWaitRequest?.();
+        }
+      };
+      server.on("request", onServerRequest);
+      let postInterval: ReturnType<typeof setInterval> | null = null;
+      let waitedPing: { identifier: string | null; actor: { profile: string | null } };
+      try {
+        const waitPromise = runCli([
+          "wait",
+          "deploys",
+          "--event",
+          "thread.posted",
+          "--timeout",
+          "15s",
+          "--json",
+        ]);
+        const firstWaitResult = await Promise.race([
+          waitRequestArrived.then(() => ({ type: "request" as const })),
+          waitPromise.then(
+            () => ({ type: "completed" as const }),
+            (error: unknown) => ({ type: "failed" as const, error }),
+          ),
+        ]);
+        if (firstWaitResult.type === "failed") throw firstWaitResult.error;
+        if (firstWaitResult.type === "completed") {
+          throw new Error("pc wait exited before sending its first request");
+        }
+        postInterval = setInterval(() => {
+          void livePoster.post("deploys", "Scheduled live ping");
+        }, 250);
+        waitedPing = JSON.parse(await waitPromise) as {
+          identifier: string | null;
+          actor: { profile: string | null };
+        };
+      } finally {
+        server.off("request", onServerRequest);
+        if (postInterval) clearInterval(postInterval);
+      }
+      expect(waitedPing.actor.profile).toBe("cron-bot");
+      expect(waitedPing.identifier).not.toBe(posted.identifier);
+
+      // `pc agent connect` redacts PAPERCLIP_API_KEY on stdout while saving real key in 0600 profile
+      const connectStdout = await runCli([
+        "agent",
+        "connect",
+        "cli-scanner",
+        "--role",
+        "engineer",
+        "--ttl",
+        "7d",
+      ]);
+      expect(connectStdout).toContain("pcp_••••••••");
+      expect(connectStdout).not.toMatch(/PAPERCLIP_API_KEY='pcp_[A-Za-z0-9_-]{10,}'/);
+      const scannerWho = JSON.parse(await runCli(["whoami", "--as", "cli-scanner", "--json"])) as {
+        principalType: string;
+        agentName: string | null;
+      };
+      expect(scannerWho.principalType).toBe("agent");
+      expect(scannerWho.agentName).toBe("cli-scanner");
+
+      // `pc tasks run` claims the task, injects PAPERCLIP_* env vars, runs child with shell: false, and completes it!
       await runCli([
         "tasks",
-        "create",
-        "runner-pool",
-        "Execute child wrapper test",
-        "--label",
-        "suite=cli",
-        "--json",
-      ]),
-    ) as { id: string; identifier: string; status: string };
-    expect(createdTask.status).toBe("todo");
-
-    // `pc tasks` and `pc tasks list` without --channel include open channel tasks
-    const tasksDefaultOut = await runCli(["tasks"]);
-    expect(tasksDefaultOut).toContain(createdTask.identifier);
-    const tasksListOut = await runCli(["tasks", "list", "--label", "suite=cli"]);
-    expect(tasksListOut).toContain(createdTask.identifier);
-
-    // `pc ask --choices --human-only` + `pc approve --answer` + `pc schedule list` / `cancel`
-    await runCli([
-      "ask",
-      createdTask.identifier,
-      "Proceed with wrapper run?",
-      "--choices",
-      "yes,no",
-      "--human-only",
-      "--as",
-      "pool-runner",
-    ]);
-    await runCli(["approve", createdTask.identifier, "--answer", "yes"]);
-    const afterApproveRead = await runCli(["read", createdTask.identifier]);
-    expect(afterApproveRead).toContain("-> yes");
-
-    const schedId = await runCli([
-      "schedule",
-      "deploys",
-      "Delayed check",
-      "--in",
-      "10m",
-      "--post",
-      "-q",
-    ]);
-    const schedListOut = await runCli(["schedule", "list"]);
-    expect(schedListOut).toContain(schedId);
-    await runCli(["schedule", "cancel", schedId]);
-
-    // `pc wait` WITHOUT --after ignores historical `posted` in #deploys and blocks for the next new event!
-    const livePoster = paperclip({ apiBase, homeDir: tempHomeDir }).as("cron-bot");
-    let waitRequestSeen = false;
-    let notifyWaitRequest: (() => void) | null = null;
-    const waitRequestArrived = new Promise<void>((resolve) => {
-      notifyWaitRequest = resolve;
-    });
-    const onServerRequest = (req: IncomingMessage) => {
-      if (!waitRequestSeen && req.url?.includes("/events/wait")) {
-        waitRequestSeen = true;
-        notifyWaitRequest?.();
-      }
-    };
-    server.on("request", onServerRequest);
-    let postInterval: ReturnType<typeof setInterval> | null = null;
-    let waitedPing: { identifier: string | null; actor: { profile: string | null } };
-    try {
-      const waitPromise = runCli([
-        "wait",
-        "deploys",
-        "--event",
-        "thread.posted",
-        "--timeout",
-        "15s",
-        "--json",
+        "run",
+        "--channel",
+        tasksChannel,
+        "--as",
+        "pool-runner",
+        "--lease",
+        "60s",
+        "--",
+        process.execPath,
+        "-e",
+        "if (!process.env.PAPERCLIP_TASK_ID || !process.env.PAPERCLIP_CLAIM_TOKEN) process.exit(2);",
       ]);
-      await waitRequestArrived;
-      postInterval = setInterval(() => {
-        void livePoster.post("deploys", "Scheduled live ping");
-      }, 250);
-      waitedPing = JSON.parse(await waitPromise) as {
-        identifier: string | null;
-        actor: { profile: string | null };
-      };
-    } finally {
-      server.off("request", onServerRequest);
-      if (postInterval) clearInterval(postInterval);
-    }
-    expect(waitedPing.actor.profile).toBe("cron-bot");
-    expect(waitedPing.identifier).not.toBe(posted.identifier);
 
-    // `pc agent connect` redacts PAPERCLIP_API_KEY on stdout while saving real key in 0600 profile
-    const connectStdout = await runCli([
-      "agent",
-      "connect",
-      "cli-scanner",
-      "--role",
-      "engineer",
-      "--ttl",
-      "7d",
-    ]);
-    expect(connectStdout).toContain("pcp_••••••••");
-    expect(connectStdout).not.toMatch(/PAPERCLIP_API_KEY='pcp_[A-Za-z0-9_-]{10,}'/);
-    const scannerWho = JSON.parse(await runCli(["whoami", "--as", "cli-scanner", "--json"])) as {
-      principalType: string;
-      agentName: string | null;
-    };
-    expect(scannerWho.principalType).toBe("agent");
-    expect(scannerWho.agentName).toBe("cli-scanner");
-
-    // `pc tasks run` claims the task, injects PAPERCLIP_* env vars, runs child with shell: false, and completes it!
-    await runCli([
-      "tasks",
-      "run",
-      "--channel",
-      "runner-pool",
-      "--as",
-      "pool-runner",
-      "--lease",
-      "60s",
-      "--",
-      process.execPath,
-      "-e",
-      "if (!process.env.PAPERCLIP_TASK_ID || !process.env.PAPERCLIP_CLAIM_TOKEN) process.exit(2);",
-    ]);
-
-    const pc = paperclip({ apiBase, homeDir: tempHomeDir });
-    const afterRun = await pc.read(createdTask.identifier);
-    expect(afterRun.kind).toBe("thread");
-    if (afterRun.kind === "thread") {
-      expect(afterRun.issue.status).toBe("done");
-    }
-  }, 90_000);
+      const pc = paperclip({ apiBase, homeDir });
+      const afterRun = await pc.read(createdTask.identifier);
+      expect(afterRun.kind).toBe("thread");
+      if (afterRun.kind === "thread") {
+        expect(afterRun.issue.status).toBe("done");
+      }
+    }, 90_000);
+  });
 });
