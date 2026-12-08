@@ -11,7 +11,7 @@ import { PanelProvider } from "../context/PanelContext";
 import { ThemeProvider } from "../context/ThemeContext";
 import { ToastProvider, useToastState } from "../context/ToastContext";
 import { DialogProvider } from "../context/DialogContext";
-import { getRecentTasksStorageKey, readRecentTasks, recordRecentTask } from "../lib/recent-tasks";
+import { getRecentTasksStorageKey, readRecentTasks, recordRecentTask, resetRecentTasksForTests } from "../lib/recent-tasks";
 import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -315,6 +315,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    resetRecentTasksForTests();
     testState.issue = BASE_ISSUE;
     testState.issuesByRef = {};
     testState.onPostComment = null;
@@ -423,6 +424,47 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     await flush();
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
+  });
+
+  it("changes task status from the breadcrumb status glyph like the task header", async () => {
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <div data-testid="breadcrumb-host">
+            <BreadcrumbBar showPropertiesToggle={false} />
+          </div>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const breadcrumbHost = container.querySelector('[data-testid="breadcrumb-host"]')!;
+    const statusTrigger = breadcrumbHost.querySelector<HTMLButtonElement>('button[aria-label^="Change status"]');
+    expect(statusTrigger).not.toBeNull();
+
+    await act(async () => {
+      statusTrigger!.click();
+    });
+    await flush();
+    const doneOption = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.textContent?.trim().endsWith("Done") && button.closest("[data-radix-popper-content-wrapper]"));
+    expect(doneOption).toBeDefined();
+
+    await act(async () => {
+      doneOption!.click();
+    });
+    await flush();
+
+    const patchCall = vi.mocked(globalThis.fetch).mock.calls.find(([input, init]) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return (init?.method ?? "GET").toUpperCase() === "PATCH"
+        && new URL(rawUrl, "http://localhost").pathname.startsWith("/api/issues/");
+    });
+    expect(patchCall).toBeDefined();
+    expect(JSON.parse(String(patchCall![1]!.body))).toMatchObject({ status: "done" });
   });
 
   it("returns to the inbox without a toast after archiving from task detail", async () => {

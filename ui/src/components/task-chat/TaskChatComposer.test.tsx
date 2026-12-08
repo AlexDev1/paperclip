@@ -14,7 +14,7 @@ import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./co
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, HeartbeatRun, IssueWorkMode } from "@paperclipai/shared";
+import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -32,6 +32,8 @@ import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
+import { getLastComposerEffort } from "../../lib/recent-composer-effort";
+import type { ComposerRunSettings } from "./composer-run-settings";
 
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
@@ -150,7 +152,7 @@ vi.mock("@mdxeditor/editor", async () => {
     listsPlugin: () => ({}),
     markdownShortcutPlugin: () => ({}),
     quotePlugin: () => ({}),
-    realmPlugin: (plugin: unknown) => plugin,
+    realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
   };
@@ -1431,6 +1433,45 @@ describe("TaskChatComposer", () => {
     await flushAsync();
     expect(container.querySelector('[data-testid="task-chat-composer-mode"]')?.getAttribute("data-pending-work-mode"))
       .toBe("ask");
+  });
+
+  it("does not hijack Shift+Tab for work mode cycling when the caret is inside a list item", () => {
+    const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
+    renderComposer({
+      onAdd: vi.fn(),
+      workMode: "standard",
+      onWorkModeChange,
+    });
+
+    const editEl = editable();
+    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    item.textContent = "nested bullet";
+    list.appendChild(item);
+    editEl.appendChild(list);
+
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.setStart(item.firstChild!, 4);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    const shiftTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    flushSync(() => {
+      item.dispatchEvent(shiftTab);
+    });
+
+    // Wrapper must let Shift+Tab pass through to the editor's list dedent handler
+    // instead of toggling Plan mode.
+    expect(shiftTab.defaultPrevented).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-mode"]')).toBeNull();
+    selection.removeAllRanges();
   });
 
   it("cycles Auto, Plan, and Ask modes with Cmd+Period while focused", () => {
@@ -2877,6 +2918,159 @@ describe("TaskChatComposer", () => {
     }
   });
 
+  it("restores the last model and effort in a fresh task composer for the same agent", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const availableModels = [
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+    ];
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue(availableModels);
+    let client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: "task-agent", name: "Mira", adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" } } as unknown as Agent;
+    const otherAgent = { ...agent, id: "other-agent", name: "Tess" };
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    function Draft({ assignee = agent, initialSettings = null, overrides }: {
+      assignee?: Agent;
+      initialSettings?: ComposerRunSettings | null;
+      overrides?: IssueAssigneeAdapterOverrides;
+    }) {
+      const [settings, setSettings] = useState(initialSettings);
+      const value = `agent:${assignee.id}`;
+      return <TaskChatComposer companyId="task-company" workMode="standard" enableReassign
+        currentAssigneeValue={value} modelAgents={new Map([[assignee.id, assignee]])}
+        assigneeAdapterOverrides={overrides}
+        reassignOptions={[{ id: value, label: assignee.name }]}
+        creation={{
+          value: "Start a task", onChange: vi.fn(), onSubmit, submitLabel: "Create task",
+          onSelectFiles: vi.fn(), runSettings: settings, onRunSettingsChange: setSettings,
+        }} />;
+    }
+    const paint = (key: string, props?: ComponentProps<typeof Draft>) =>
+      render(<QueryClientProvider client={client}><Draft key={key} {...props} /></QueryClientProvider>);
+    const paintConversation = () =>
+      render(<QueryClientProvider client={client}><CoordinatorPresentation.Provider value>
+        <TaskChatComposer onAdd={onAdd} conversationMode companyId="task-company" workMode="standard"
+          currentAssigneeValue={`agent:${agent.id}`} modelAgents={new Map([[agent.id, agent]])}
+          reassignOptions={[{ id: `agent:${agent.id}`, label: agent.name }]} />
+      </CoordinatorPresentation.Provider></QueryClientProvider>);
+    const click = async (selector: string) =>
+      act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+    const chooseModel = async (label: string) => {
+      await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Choose exact model"]');
+      const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+        .find((item) => item.textContent?.startsWith(label))!;
+      await act(async () => option.click());
+    };
+    const resetCatalog = () => {
+      render(<></>);
+      client.clear();
+      client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    };
+    const waitForEffort = () => vi.waitFor(async () => {
+      await flushAsync();
+      expect(container.querySelector('[aria-label="Select model and effort"]')?.textContent).toContain("High");
+    });
+    try {
+      paint("first");
+      await flushAsync();
+      await chooseModel("Claude Sonnet 4.6");
+      const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(range, "3");
+        range.dispatchEvent(new Event("change", { bubbles: true }));
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      expect(getLastComposerEffort("task-company")).toBe("high");
+      resetCatalog();
+      paintConversation();
+      await waitForEffort();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("Claude Sonnet 4.5");
+      typeText("Continue the conversation");
+      await act(async () => sendButton().click());
+      expect(onAdd).toHaveBeenLastCalledWith("Continue the conversation", undefined, undefined, undefined,
+        expect.any(String), { model: null, effort: "high", fast: false });
+
+      paint("other", { assignee: otherAgent });
+      await waitForEffort();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("Claude Sonnet 4.5");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
+      resetCatalog();
+      let finishDiscovery!: (models: typeof availableModels) => void;
+      catalog.mockImplementation(() => new Promise((resolve) => { finishDiscovery = resolve; }));
+      paint("second");
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
+
+      paint("inherited", { overrides: { adapterConfig: { model: "claude-sonnet-4-5" } } });
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-5");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+
+      const explicit = { model: "claude-sonnet-4-5", effort: "low", fast: false };
+      paint("recovered", { initialSettings: explicit });
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", explicit);
+
+      paint("pending-model-choice");
+      await chooseModel("Use agent default");
+      expect(document.querySelector('[data-testid="selected-effort"]')).toBeNull();
+      await act(async () => finishDiscovery(availableModels));
+      await vi.waitFor(async () => {
+        await flushAsync();
+        expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("High");
+      });
+
+      resetCatalog();
+      catalog.mockImplementation(() => new Promise(() => {}));
+      paint("reload-before-discovery");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
+      resetCatalog();
+      catalog.mockResolvedValue(availableModels);
+      paint("after-pending-model-choice");
+      await waitForEffort();
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
+      await chooseModel("Claude Sonnet 4.6");
+
+      resetCatalog();
+      catalog.mockResolvedValue(availableModels.slice(1));
+      paint("limited-catalog");
+      await flushAsync();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
+
+      paint("reset");
+      await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Reset to agent default"]');
+      expect(getLastComposerEffort("task-company")).toBeNull();
+      paint("after-reset");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+
+      catalog.mockResolvedValue(availableModels);
+      paintConversation();
+      await flushAsync();
+      typeText("Continue with defaults");
+      await act(async () => sendButton().click());
+      expect(onAdd.mock.calls.at(-1)?.slice(5)).toEqual([]);
+    } finally {
+      render(<></>);
+      client.clear();
+      catalog.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   describe("paused task takeover", () => {
     it("allows only standalone /new to resume a paused conversation through the normal composer", async () => {
       const onAdd = vi.fn().mockResolvedValue(undefined);
@@ -3177,6 +3371,71 @@ describe("TaskChatComposer", () => {
 
       expect(editable().textContent).toBe("Preserved draft with **markdown**");
       expect(container.textContent).not.toContain("Write instead");
+    });
+
+    it("collapses the takeover to its header and expands it again without losing the draft answer", async () => {
+      const onSubmit = vi.fn();
+      renderComposer({
+        onAdd: vi.fn(),
+        workMode: "standard",
+        takeover: {
+            id: "collapsible-question",
+            label: "Questions",
+            pendingCount: 1,
+            inlineSkip: true,
+            content: (
+              <QuestionForm
+                id="collapsible-question"
+                questionSet={{
+                  schema: "paperclip.question_set.v1",
+                  questions: [
+                    {
+                      id: "approach",
+                      prompt: "Which approach?",
+                      required: true,
+                      answerMode: "single_select",
+                      options: [
+                        { id: "a", label: "Option one" },
+                        { id: "b", label: "Option two" },
+                      ],
+                    },
+                  ],
+                }}
+                onSubmit={onSubmit}
+              />
+            ),
+            onDismiss: vi.fn(),
+            onSkip: vi.fn(),
+          },
+      });
+
+      const body = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]');
+      const header = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]');
+      const optionTwo = () =>
+        Array.from(container.querySelectorAll<HTMLElement>('[role="radio"]')).find((el) =>
+          el.textContent?.includes("Option two"),
+        );
+      expect(body()?.classList.contains("hidden")).toBe(false);
+      flushSync(() => optionTwo()?.click());
+      await flushAsync();
+      expect(optionTwo()?.getAttribute("aria-checked")).toBe("true");
+
+      const collapse = header()?.querySelector<HTMLButtonElement>('button[aria-label="Collapse Questions"]');
+      expect(collapse?.getAttribute("aria-expanded")).toBe("true");
+      flushSync(() => collapse?.click());
+
+      expect(body()?.classList.contains("hidden")).toBe(true);
+      expect(body()?.textContent).toContain("Which approach?");
+      expect(header()?.textContent).toContain("Questions");
+      const expand = header()?.querySelector<HTMLButtonElement>('button[aria-label="Expand Questions"]');
+      expect(expand?.getAttribute("aria-expanded")).toBe("false");
+      expect(header()?.querySelector('button[aria-label="Dismiss Questions"]')).not.toBeNull();
+
+      flushSync(() => expand?.click());
+      await flushAsync();
+      expect(body()?.classList.contains("hidden")).toBe(false);
+      expect(optionTwo()?.getAttribute("aria-checked")).toBe("true");
+      expect(onSubmit).not.toHaveBeenCalled();
     });
 
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {
@@ -4000,7 +4259,21 @@ describe("composer Stop", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("switches Stop to Send with text, whitespace back to Stop, without interrupting on keyboard submit", async () => {
+  it("keeps Stop available alongside Send while typing a draft and preserves the draft when stopping", async () => {
+    const onStop = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} />);
+    typeText("it's your job");
+    expect(sendButton().disabled).toBe(false);
+    expect(stopButton()?.title).toBe("Stop response");
+    flushSync(() => stopButton()!.click());
+    await flushAsync();
+    expect(onStop).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe("it's your job");
+  });
+
+  it("keeps Send enabled with text alongside Stop, returns to single Stop on whitespace, without interrupting on keyboard submit", async () => {
     const onStop = vi.fn(async () => {});
     const onAdd = vi.fn(async () => {});
     render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" />);
@@ -4009,7 +4282,7 @@ describe("composer Stop", () => {
     expect(onStop).not.toHaveBeenCalled();
     expect(onAdd).not.toHaveBeenCalled();
     typeText("Check mobile too.");
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(false);
     flushSync(() => sendButton().click());
     await flushAsync();
@@ -4017,6 +4290,7 @@ describe("composer Stop", () => {
     expect(onStop).not.toHaveBeenCalled();
     typeText(" \n ");
     expect(stopButton()?.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
   });
 
   it("blocks duplicate stops and preserves text typed while stopping", async () => {
@@ -4061,19 +4335,19 @@ describe("composer Stop", () => {
     expect(sendButton().getAttribute("aria-label")).toBe("Save queued message");
   });
 
-  it.each([false, true])("keeps attachments in send mode after upload (failed=%s)", async (failed) => {
+  it.each([false, true])("keeps attachments in send mode after upload while keeping Stop available (failed=%s)", async (failed) => {
     let resolve!: (value: never) => void;
     let reject!: (error: Error) => void;
     const onAttachImage = vi.fn(() => new Promise<never>((done, fail) => { resolve = done; reject = fail; }));
     render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onStop={vi.fn()} onAttachImage={onAttachImage} />);
     pasteFiles([new File(["notes"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(true);
     if (failed) reject(new Error("Upload failed"));
     else resolve({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" } as never);
     await flushAsync();
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(failed);
   });
 });
