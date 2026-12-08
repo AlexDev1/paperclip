@@ -1085,6 +1085,8 @@ Rules:
 - Set `supersedeOnUserComment: true` when a later board/user comment should expire the pending request. On that wake, revise the artifact/proposal and create a fresh confirmation if approval is still needed.
 - A pending interaction is an explicit waiting path. Before ending the heartbeat, update the source issue into a visible waiting posture, normally `in_review`, and leave a comment that names the response needed and the effective audience.
 - For plan approval, update the `plan` issue document first, create the confirmation against the latest plan revision, set the source issue to `in_review`, and wait for acceptance before implementation.
+- For implementation on the same issue, include `payload.implementationHandoff: { "assigneeAgentId": "<agent UUID>" }` alongside the exact `plan` target. The card asks a person with assignment permission to approve implementation by that agent. Paperclip records the decision, assignment and wake intent together. The implementation scope is the approved plan revision. Existing workspace and execution policies apply.
+- A repository validator can read that approval at `GET /api/issues/:id/implementation-authority?runId=<current run UUID>` with the current agent run token. The response uses `paperclip.execution-authority/v1` and binds the issue, run, assignee, interaction and exact approved plan revision. It includes that revision's `planBody`. The route requires a current checkout owned by this run.
 
 ### Conversational confirmation answers
 

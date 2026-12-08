@@ -1856,6 +1856,10 @@ export const requestConfirmationPayloadSchema = z.object({
   detailsMarkdown: z.string().max(20000).nullable().optional(),
   supersedeOnUserComment: z.boolean().optional(),
   target: requestConfirmationTargetSchema.nullable().optional(),
+  implementationHandoff: z.object({
+    assigneeAgentId: z.string().guid(),
+    projectId: z.string().guid().nullable().optional(),
+  }).strict().optional(),
   toolAction: requestConfirmationToolActionPayloadSchema.optional(),
   secretProposal: requestConfirmationSecretProposalPayloadSchema.optional(),
 });

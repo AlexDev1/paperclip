@@ -219,3 +219,12 @@ A change is done when all are true:
 3. Contracts are synced across db/shared/server/ui
 4. Docs updated when behavior or commands change. `doc/DEVELOPING.md` holds setup, commands, and everyday workflow only, and `doc/DATABASE.md` holds database setup and the rules for every schema change. Put a note about how a subsystem behaves in that subsystem's doc (see "More documentation" in `doc/DEVELOPING.md`), or leave it in the PR description when the code and tests already say it.
 5. PR description follows the [PR template](.github/PULL_REQUEST_TEMPLATE.md) with all sections filled in (including Model Used)
+
+## Graphify
+
+The local Graphify index lives at `graphify-out/graph.json`. Install the CLI and local MCP with `uv tool install 'graphifyy[mcp,sql,terraform]==0.9.50'`, then build the index with `graphify extract . --code-only --no-cluster --max-workers 4`.
+
+- Follow the workspace's CodeGraph rule when a `.codegraph/` index exists. Use `graphify query "<question>"` when the Graphify index is available and CodeGraph is unavailable, or when the user asks for Graphify.
+- Use `graphify path "<A>" "<B>"` for paths, `graphify explain "<symbol>"` for related symbols, and source files to confirm graph findings.
+- Refresh the graph with `graphify extract . --code-only --no-cluster --max-workers 4` when the indexed source changes and an updated graph is needed.
+- Use the installed Graphify skill for explicit Graphify requests. Keep extraction local and code-only unless the user requests semantic indexing.

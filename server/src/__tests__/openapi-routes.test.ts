@@ -841,6 +841,14 @@ describe("openapi routes", () => {
     expect(res.body.paths["/api/health"].get.security).toEqual([]);
     expect(res.body.paths["/api/mcp/project-tools"].post.security).toEqual([{ AgentRunAuth: [] }]);
     expect(res.body.paths["/api/mcp/project-tools"].post["x-paperclip-authorization"]).toEqual({ actor: "agent", heartbeatBound: true, taskBound: true });
+    const implementationAuthority = res.body.paths["/api/issues/{id}/implementation-authority"].get;
+    expect(implementationAuthority.security).toEqual([{ AgentRunAuth: [] }]);
+    expect(implementationAuthority.parameters).toContainEqual({
+      name: "runId",
+      in: "query",
+      required: true,
+      schema: { type: "string", format: "uuid" },
+    });
     expect(res.body.paths["/mcp/gateways/{gatewayPublicId}"].post.security).toEqual([]);
     expect(res.body.paths["/api/mcp/gateways/{gatewayPublicId}"]).toBeUndefined();
     expect(res.body.paths["/api/companies"].get.parameters).toContainEqual({

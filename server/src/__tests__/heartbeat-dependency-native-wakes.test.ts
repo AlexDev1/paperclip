@@ -531,6 +531,54 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
     expect(dispatchedRequests[0]).toMatchObject({ runId: dispatchedRun!.id });
   });
 
+  it.each([2, 3])("checks assignment version %s before dispatching an implementation handoff", async statusVersion => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Handoff", issuePrefix: `H${companyId.slice(0, 6).toUpperCase()}` });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Lead", role: "engineer", status: "active", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true } }, permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Implementation task", status: "todo", statusVersion,
+      assigneeAgentId: agentId, responsibleUserId: "responsible-user",
+    });
+    const interactionId = randomUUID(), revisionId = randomUUID();
+    const [plan] = await db.insert(documents).values({ companyId, latestBody: "Implement the approved task.", latestRevisionId: revisionId }).returning();
+    await db.insert(documentRevisions).values({ id: revisionId, companyId, documentId: plan.id, revisionNumber: 1, body: plan.latestBody });
+    await db.insert(issueDocuments).values({ companyId, issueId, documentId: plan.id, key: "plan" });
+    const planReviewInteraction = {
+      id: interactionId, kind: "request_confirmation", status: "accepted", implementationHandoff: true,
+      assignment: { projectId: null, statusVersion: 2 },
+      acceptedTargetRevision: { issueId, key: "plan", revisionId },
+    };
+    const [intent] = await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "system", requestedByActorId: "native-status-committer", idempotencyKey: `implementation-handoff:${interactionId}`,
+      payload: { issueId, _paperclipWakeContext: { issueId, planReviewInteraction, forceFreshSession: true, workspaceRefreshReason: "accepted_plan_confirmation" } },
+    }).returning();
+
+    const current = statusVersion === 2;
+    const dispatch = await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    expect(dispatch.dispatched).toBe(current ? 1 : 0);
+    await heartbeat.drainActiveRunExecutions();
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, intent.id));
+    expect(saved.status).toBe(current ? "coalesced" : "skipped");
+    const dispatchedRequests = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      sql`${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'`,
+    ));
+    expect(dispatchedRequests).toHaveLength(1);
+    expect(dispatchedRequests[0]!.runId).toBe(saved.runId);
+    if (current) {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved.runId!));
+      expect(run).toMatchObject({ agentId, status: "succeeded", contextSnapshot: { planReviewInteraction } });
+    } else {
+      expect(saved.runId).toBeNull();
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
+    }
+  });
+
   it.each(["onboarding", "ordinary", "cancelled"])("dispatches only a verified completed onboarding report: %s", async kind => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), childId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Completion", issuePrefix: `R${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}` });

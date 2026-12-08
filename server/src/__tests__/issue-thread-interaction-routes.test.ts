@@ -29,6 +29,7 @@ const mockIssueService = vi.hoisted(() => ({
   addComment: vi.fn(),
 }));
 const mockDecisionReceipts = vi.hoisted(() => ({ list: vi.fn(), listCreatedTasks: vi.fn() }));
+const mockEnqueueHandoffWake = vi.hoisted(() => vi.fn(async () => "wake-intent"));
 const mockDocumentService = vi.hoisted(() => ({ getIssueDocumentRevision: vi.fn() }));
 const mockProjectService = vi.hoisted(() => ({ getById: vi.fn() }));
 
@@ -172,6 +173,9 @@ vi.mock("../services/trust-preset-resolver.js", () => ({
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/native-runtime/status-decision-committer.js", () => ({
+    enqueueWake: mockEnqueueHandoffWake,
+  }));
   vi.doMock("../services/conversation-decision-receipts.js", () => ({
     conversationDecisionReceiptsService: () => mockDecisionReceipts,
   }));
@@ -1124,6 +1128,106 @@ describe("issue thread interaction routes", () => {
     expect(res.status).toBe(200);
     expect(mockQuestionResponseDeliveries.deliver).toHaveBeenCalledWith("interaction-2");
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("records an implementation handoff wake in the confirmation transaction", async () => {
+    const planTarget = {
+      type: "issue_document", issueId: ISSUE_ID, key: "plan",
+      revisionId: RUN_1, revisionNumber: 2,
+    };
+    const pending = {
+      id: "implementation-handoff", issueId: ISSUE_ID, companyId: "company-1",
+      kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee_on_accept",
+      effectiveResolverPolicy: "human_only",
+      payload: {
+        version: 1, prompt: "Approve implementation?", target: planTarget,
+        implementationHandoff: { assigneeAgentId: CREATED_AGENT_ID, projectId: null },
+      },
+    };
+    mockInteractionService.getForIssue.mockResolvedValue(pending);
+    const tx = { select: () => ({ from: () => ({ where: () => ({
+      for: async () => [{ projectId: null, parentId: null }],
+      limit: async () => [{ projectId: null, statusVersion: 2 }],
+    }) }) }) };
+    mockInteractionService.acceptInteraction.mockImplementationOnce(async (...args) => {
+      const options = args[4] as {
+        beforeResolveInTransaction: (transaction: typeof tx) => Promise<void>;
+        afterResolveInTransaction: (transaction: typeof tx, result: unknown) => Promise<void>;
+      };
+      const interaction = { ...pending, status: "accepted", result: { outcome: "accepted" } };
+      await options.beforeResolveInTransaction(tx);
+      await options.afterResolveInTransaction(tx, interaction);
+      return {
+        interaction, createdIssues: [],
+        continuationIssue: { id: ISSUE_ID, status: "todo", workMode: "standard", assigneeAgentId: CREATED_AGENT_ID, assigneeUserId: null },
+      };
+    });
+    const response = await request(await createApp())
+      .post(`/api/issues/${ISSUE_ID}/interactions/${pending.id}/accept`).send({});
+
+    expect(response.status).toBe(200);
+    expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "tasks:assign", scope: expect.objectContaining({ issueId: ISSUE_ID, assigneeAgentId: CREATED_AGENT_ID }),
+    }));
+    expect(mockEnqueueHandoffWake).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      tx, issueId: ISSUE_ID, agentId: CREATED_AGENT_ID, idempotencyKey: `implementation-handoff:${pending.id}`,
+      contextSnapshot: expect.objectContaining({
+        forceFreshSession: true,
+        planReviewInteraction: expect.objectContaining({
+          implementationHandoff: true,
+          acceptedTargetRevision: expect.objectContaining({ issueId: ISSUE_ID, key: "plan", revisionId: RUN_1, revisionNumber: 2 }),
+          assignment: { projectId: null, statusVersion: 2 },
+        }),
+      }),
+    }));
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("does not accept a caller-supplied run id from an agent API key as execution authority", async () => {
+    const response = await request(await createApp({
+      type: "agent", source: "agent_key", agentId: ASSIGNEE_AGENT_ID,
+      companyId: "company-1", runId: RUN_1,
+    })).get(`/api/issues/${ISSUE_ID}/implementation-authority?runId=${RUN_1}`);
+
+    expect(response.status).toBe(403);
+  });
+
+  it.each([
+    { checkoutRunId: RUN_1, current: true, status: 200 },
+    { checkoutRunId: RUN_1, current: false, status: 409 },
+    { checkoutRunId: null, current: true, status: 404 },
+  ])("reads the approved plan only after checkout and while current ($status)", async ({ checkoutRunId, current, status }) => {
+    const target = { type: "issue_document", key: "plan", issueId: ISSUE_ID, revisionId: RUN_1, revisionNumber: 2 };
+    const interactionId = "handoff-confirmation";
+    const payload = { target, implementationHandoff: { assigneeAgentId: ASSIGNEE_AGENT_ID } };
+    const body = "Implement the approved plan.";
+    const rows = [
+      [{ id: ISSUE_ID, companyId: "company-1", projectId: null, assigneeAgentId: ASSIGNEE_AGENT_ID, checkoutRunId, executionRunId: RUN_1 }],
+      [{ id: RUN_1, issueId: ISSUE_ID, agentId: ASSIGNEE_AGENT_ID, status: "running", contextSnapshot: {
+        planReviewInteraction: { id: interactionId, implementationHandoff: true, assignment: { projectId: null }, acceptedTargetRevision: target },
+      } }],
+      [{ id: interactionId, payload, result: { outcome: "accepted" }, resolvedByUserId: "board-user" }],
+      current ? [{ id: OTHER_ISSUE_ID, latestRevisionId: RUN_1, revisionNumber: 2, body }] : [],
+    ];
+    for (const result of rows) {
+      const select = {
+        innerJoin: () => select,
+        where: () => ({ limit: async () => result }),
+      };
+      mockDbSelectFrom.mockImplementationOnce(() => select as unknown as ReturnType<typeof mockDbSelectFrom>);
+    }
+    const response = await request(await createApp({
+      type: "agent", source: "agent_jwt", agentId: ASSIGNEE_AGENT_ID,
+      companyId: "company-1", runId: RUN_1,
+    })).get(`/api/issues/${ISSUE_ID}/implementation-authority?runId=${RUN_1}`);
+
+    expect(response.status).toBe(status);
+    if (status === 200) {
+      expect(response.body).toMatchObject({
+        schema: "paperclip.execution-authority/v1", issueId: ISSUE_ID, runId: RUN_1,
+        assigneeAgentId: ASSIGNEE_AGENT_ID, interactionId, planRevisionId: RUN_1, planBody: body,
+      });
+    }
   });
 
   it.each([

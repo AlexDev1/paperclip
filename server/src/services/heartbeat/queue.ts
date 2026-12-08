@@ -2,6 +2,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
+import { documentService } from "../documents.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
@@ -3875,7 +3876,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sourceRunId: readNonEmptyString(enrichedContextSnapshot.previousRunId)!,
             })) return { kind: "deferred" as const };
           }
-          const issueStateGuard = opts.issueStateGuard;
+          const planReview = parseObject(enrichedContextSnapshot.planReviewInteraction);
+          const handoffAssignment = parseObject(planReview.assignment);
+          const handoffRevisionId = readNonEmptyString(parseObject(planReview.acceptedTargetRevision).revisionId);
+          const handoffRevision = planReview.implementationHandoff === true && handoffRevisionId
+            ? await documentService(tx as unknown as Db).getIssueDocumentRevision(issue.id, "plan", handoffRevisionId)
+            : null;
+          const issueStateGuard: WakeupOptions["issueStateGuard"] = planReview.implementationHandoff === true
+            ? {
+                assigneeAgentId: agentId,
+                statuses: handoffRevision ? ["todo"] : [],
+                projectId: readNonEmptyString(handoffAssignment.projectId),
+                statusVersion: typeof handoffAssignment.statusVersion === "number" ? handoffAssignment.statusVersion : -1,
+              }
+            : opts.issueStateGuard;
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
@@ -3899,6 +3913,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issueStateGuard &&
             (!issueStateGuard.statuses.includes(issue.status) ||
               issue.assigneeAgentId !== issueStateGuard.assigneeAgentId ||
+              (issueStateGuard.projectId !== undefined && issue.projectId !== issueStateGuard.projectId) ||
               (issueStateGuard.statusVersion !== undefined && issue.statusVersion !== issueStateGuard.statusVersion) ||
               (issueStateGuard.monitorNextCheckAt !== undefined && (
                 activeMonitorRun !== null || issue.assigneeUserId !== null ||
@@ -3921,7 +3936,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 ...(payload ?? {}),
                 heartbeatSkip: {
                   reason:
-                    "Issue status or assignee changed before the wake could be queued.",
+                    planReview.implementationHandoff === true && !handoffRevision
+                      ? "The approved implementation plan is no longer available."
+                      : "Issue status, assignee or project changed before the wake could be queued.",
                   issueId: issue.id,
                   expectedStatuses: issueStateGuard.statuses,
                   actualStatus: issue.status,
@@ -5705,7 +5722,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .returning({ id: agentWakeupRequests.id });
       if (claimed.length === 0) continue;
 
-      const scopeKey = issueId
+      // A handoff wake carries the only implementation decision for its plan.
+      // A nearby status wake for the same agent and issue cannot deliver it.
+      const implementationHandoff = parseObject(wakeContext.planReviewInteraction).implementationHandoff === true;
+      const scopeKey = issueId && !implementationHandoff
         ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
         : null;
       const priorDelivery = scopeKey

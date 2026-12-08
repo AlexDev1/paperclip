@@ -65,6 +65,7 @@ export function buildPaperclipTaskMarkdown(input: {
     revisionNumber?: number | null;
   } | null;
   acceptedPlanContinuation?: boolean;
+  implementationHandoff?: boolean;
   conversationConfirmations?: ConversationConfirmationContext;
   taskPlan?: {
     documentId: string;
@@ -371,6 +372,9 @@ export function buildPaperclipTaskMarkdown(input: {
       lines.push(
         `- Approved plan:${revisionNumber} ${input.acceptedPlan.revisionId}${documentId}. Follow this exact revision, not a later draft.`,
       );
+      if (input.implementationHandoff) {
+        lines.push("Paperclip recorded a person's approval to implement this revision and assigned this issue to you. Use the Paperclip issue and its checkout for this handoff.");
+      }
     }
     const description =
       input.includeDescription === false || issue.conversationAgentId ? "" : issue.description?.trim();

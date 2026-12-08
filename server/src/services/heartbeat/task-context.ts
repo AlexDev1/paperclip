@@ -410,6 +410,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         "accepted_plan_confirmation" &&
       Object.keys(parseObject(context.acceptedPlanWakeRouting)).length ===
         0,
+    implementationHandoff:
+      parseObject(context.planReviewInteraction).implementationHandoff === true,
     acceptedPlan: (() => {
       const accepted = parseObject(
         parseObject(context.planReviewInteraction).acceptedTargetRevision,

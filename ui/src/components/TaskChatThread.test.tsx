@@ -4493,6 +4493,24 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
   const props = { conversationMode, issueId: "issue-1", currentUserId: "user-board", onAdd: async () => {}, onSubmitInteractionAnswers: vi.fn() };
   const takeover = () => container.querySelector('[data-testid="task-chat-composer-takeover"]');
   const pendingIndicator = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-pending-input-indicator"]');
+  it("shows who will implement an approved plan in the compact decision card", () => {
+    planState.data = planDocument();
+    const review = planReviewInteraction();
+    const handoff = {
+      ...review,
+      payload: {
+        ...review.payload,
+        prompt: "Approve implementation of this plan and assign it to Axon Lead?",
+        acceptLabel: "Approve implementation",
+        implementationHandoff: { assigneeAgentId: "agent-lead", projectId: null },
+      },
+    } as IssueThreadInteraction;
+    render(<TaskChatThread {...props} comments={[]} interactions={[handoff]} onAcceptInteraction={vi.fn()} />);
+
+    expect(takeover()?.textContent).toContain("assign it to Axon Lead");
+    expect(takeover()?.textContent).toContain("Approve implementation");
+  });
+
   it.each([false, true])("removes an old plan approval as soon as the newer document arrives (coordinator=%s)", coordinator => {
     const review = planReviewInteraction();
     planState.data = planDocument();

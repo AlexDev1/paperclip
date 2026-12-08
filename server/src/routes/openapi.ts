@@ -1809,7 +1809,9 @@ function resolveOperationAuthLevel(
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
-  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
+  if (key === "POST /api/mcp/project-tools"
+    || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools"
+    || key === "GET /api/issues/{id}/implementation-authority") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -4995,6 +4997,38 @@ registry.registerPath({
   description: "Read current documents for 1–200 comma-separated task UUIDs in one request. Company and task read permissions apply. Unreadable, hidden, foreign and nonexistent tasks are omitted; a readable task without this key returns document:null. Items follow first-requested ID order with duplicates removed. includeBody defaults to true; includeBody=false returns revision metadata and updatedAt without loading bodies, for cache validation. No break-glass access. Responses over 8 MiB fail with 413; split the IDs into smaller requests. Native helpers can use save_api_response then download_artifact to relay the complete batch without per-task calls. Verify every requested ID is present before treating the inventory as complete.",
   request: { params: z.object({ companyId: z.string().uuid() }), query: issueDocumentBatchQuerySchema },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 413: { description: "Split the document batch into smaller requests" }, 429: { description: "At most two active reads per actor and eight per server instance; retry after an active read finishes", headers: { "Retry-After": { schema: { type: "string", enum: ["1"] } } } } },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/implementation-authority",
+  tags: ["issues"],
+  summary: "Read approved implementation authority",
+  description: "Requires the current agent run token and checkout. Returns the exact current plan revision approved for implementation by this assignee.",
+  request: {
+    params: z.object({ id: z.string().uuid() }),
+    query: z.object({ runId: z.string().uuid() }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      schema: z.literal("paperclip.execution-authority/v1"),
+      issueId: z.string().uuid(),
+      runId: z.string().uuid(),
+      assigneeAgentId: z.string().uuid(),
+      interactionId: z.string().uuid(),
+      projectId: z.string().uuid().nullable(),
+      planId: z.string().uuid(),
+      planRevisionId: z.string().uuid(),
+      planRevision: z.number().int().positive(),
+      planDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      planBody: z.string(),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
 });
 
 registry.registerPath({

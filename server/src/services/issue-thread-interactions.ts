@@ -24,6 +24,7 @@ import { bindQualityReview, requiredQualityReview } from "./required-quality-rev
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { connectionIntentDeliveries } from "@paperclipai/db";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -173,6 +174,7 @@ import {
 } from "./issue-review-policy.js";
 import {
   issueService,
+  TERMINAL_HEARTBEAT_RUN_STATUSES,
   listIssueDependencyReadinessMap,
   executeIssuePostCommitActions,
   type IssuePostCommitAction,
@@ -218,6 +220,8 @@ type InteractionActor = {
   resolutionDetails?: Record<string, unknown>;
   /** Set only by resolveConfirmationFromComment for its verified reply author. */
   relayedHumanUserId?: string | null;
+  /** Set only by the authenticated board issue-interaction mutation route. */
+  implementationHandoffBoardAction?: boolean;
 };
 
 async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; companyId: string }, actor: InteractionActor, texts: string[] = []) {
@@ -562,10 +566,12 @@ function assertInteractionResolutionAllowed(
 type IssueResolutionContext = {
   id: string;
   companyId: string;
+  projectId?: string | null;
   identifier?: string | null;
   channelId?: string | null;
   status: string;
   executionRunId: string | null;
+  checkoutRunId?: string | null;
   hiddenAt?: Date | null;
   workMode: string;
   assigneeAgentId: string | null;
@@ -574,6 +580,7 @@ type IssueResolutionContext = {
   createdByAgentId: string | null;
   createdByUserId: string | null;
   responsibleUserId?: string | null;
+  conversationAgentId?: string | null;
   executionPolicy?: unknown;
   executionState?: unknown;
 };
@@ -584,6 +591,13 @@ async function assertRequestConfirmationResolutionAllowedUnderLock(
   interaction: IssueThreadInteractionRow,
   actor: InteractionActor,
 ) {
+  if (
+    interaction.kind === "request_confirmation" &&
+    (interaction.payload as { implementationHandoff?: unknown }).implementationHandoff !== undefined &&
+    (!actor.userId || actor.agentId || actor.systemId || actor.relayedHumanUserId || !actor.implementationHandoffBoardAction)
+  ) {
+    throw forbidden("Implementation plan handoffs require a direct human decision");
+  }
   if (isTerminalIssueStatus(issue.status)) {
     throw conflict(
       "Interaction is no longer actionable because the issue is closed",
@@ -679,6 +693,20 @@ function isEquivalentCreateRequest(
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
 ) {
+  const canonicalPayload = (payload: unknown) => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+    const canonical = structuredClone(payload) as Record<string, unknown>;
+    const handoff = canonical.implementationHandoff;
+    if (handoff && typeof handoff === "object" && !Array.isArray(handoff)) {
+      // The prompt and project binding are server-authored. Retries identify
+      // the requested agent and plan target, not those normalized fields.
+      canonical.prompt = "<implementation-handoff-prompt>";
+      const canonicalHandoff = { ...(handoff as Record<string, unknown>) };
+      delete canonicalHandoff.projectId;
+      canonical.implementationHandoff = canonicalHandoff;
+    }
+    return canonical;
+  };
   return (
     row.kind === input.kind &&
     row.requestedResolverPolicy === input.resolverPolicy &&
@@ -691,7 +719,7 @@ function isEquivalentCreateRequest(
     (row.summary ?? null) === (input.summary ?? null) &&
     (row.createdByAgentId ?? null) === (actor.agentId ?? null) &&
     (row.createdByUserId ?? null) === (actor.userId ?? null) &&
-    isDeepStrictEqual(row.payload, input.payload)
+    isDeepStrictEqual(canonicalPayload(row.payload), canonicalPayload(input.payload))
   );
 }
 
@@ -2541,6 +2569,7 @@ export function issueThreadInteractionService(
       sql`NOT EXISTS (SELECT 1 FROM ${toolActionRequests} WHERE ${toolActionRequests.interactionId} = ${issueThreadInteractions.id})`,
     )).orderBy(asc(issueThreadInteractions.id)).limit(100);
     return { rows: rows.flatMap(row => {
+      if ((row.interaction.payload as { implementationHandoff?: unknown }).implementationHandoff !== undefined) return [];
       const references = getMergeConfirmationPullRequestReferences(row.interaction);
       return references.length ? [{ ...row, references }] : [];
     }), after: rows.at(-1)?.interaction.id, complete: rows.length < 100 };
@@ -2921,10 +2950,12 @@ export function issueThreadInteractionService(
         .select({
           id: issues.id,
           companyId: issues.companyId,
+          projectId: issues.projectId,
           identifier: issues.identifier,
           channelId: issues.channelId,
           status: issues.status,
           executionRunId: issues.executionRunId,
+          checkoutRunId: issues.checkoutRunId,
           hiddenAt: issues.hiddenAt,
           workMode: issues.workMode,
           assigneeAgentId: issues.assigneeAgentId,
@@ -2933,6 +2964,7 @@ export function issueThreadInteractionService(
           createdByAgentId: issues.createdByAgentId,
           createdByUserId: issues.createdByUserId,
           responsibleUserId: issues.responsibleUserId,
+          conversationAgentId: issues.conversationAgentId,
           executionPolicy: issues.executionPolicy,
           executionState: issues.executionState,
         })
@@ -3027,10 +3059,13 @@ export function issueThreadInteractionService(
       }
 
       const acceptedInteraction = hydrateInteraction(updated);
-      await args.mutationOptions?.afterResolveInTransaction?.(
-        tx,
-        acceptedInteraction,
-      );
+      const implementationHandoff =
+        lockedCurrent.kind === "request_confirmation"
+          ? (lockedCurrent.payload as { implementationHandoff?: { assigneeAgentId: string; projectId?: string | null } }).implementationHandoff
+          : undefined;
+      if (!implementationHandoff) {
+        await args.mutationOptions?.afterResolveInTransaction?.(tx, acceptedInteraction);
+      }
       const acceptedBoardEvent = await appendInteractionResolvedBoardEvent(
         tx as unknown as Db,
         {
@@ -3063,7 +3098,94 @@ export function issueThreadInteractionService(
           task: { createdByUserId: issueContext.createdByUserId ?? null, responsibleUserId: issueContext.responsibleUserId ?? null },
         });
       }
-      if (isNativeCompletionReview(lockedCurrent)) {
+      if (implementationHandoff) {
+        if (issueContext.conversationAgentId) {
+          throw conflict("Implementation handoff is unavailable for conversation-owned issues");
+        }
+        // A handoff transfers the accepted plan to a new implementation owner.
+        // It is valid only for a direct board decision, never an agent decision
+        // relayed through a human comment.
+        if (
+          !args.actor.userId || args.actor.agentId || args.actor.systemId ||
+          args.actor.relayedHumanUserId || !args.actor.implementationHandoffBoardAction
+        ) {
+          throw forbidden("Implementation plan handoffs require a direct human decision");
+        }
+        if (
+          lockedTarget?.type !== "issue_document" ||
+          lockedTarget.key !== "plan" ||
+          lockedTarget.issueId !== issueContext.id ||
+          implementationHandoff.projectId !== (issueContext.projectId ?? null)
+        ) {
+          throw conflict("Implementation handoff requires the current plan document");
+        }
+        if (issueContext.status === "blocked" || issueContext.status === "in_progress") {
+          throw conflict("Implementation handoff is unavailable while the issue is blocked or executing");
+        }
+        if (issueContext.checkoutRunId) {
+          throw conflict("Implementation handoff is unavailable while the issue has an execution checkout");
+        }
+        if (issueContext.executionRunId) {
+          const [executionRun] = await tx.select({ status: heartbeatRuns.status })
+            .from(heartbeatRuns)
+            .where(and(
+              eq(heartbeatRuns.id, issueContext.executionRunId),
+              eq(heartbeatRuns.companyId, issueContext.companyId),
+            ))
+            .for("update");
+          if (executionRun && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status)) {
+            throw conflict("Implementation handoff is unavailable while an execution run is active");
+          }
+        }
+        const readiness = (await listIssueDependencyReadinessMap(
+          tx as unknown as Db,
+          issueContext.companyId,
+          [issueContext.id],
+          true,
+        )).get(issueContext.id);
+        if (readiness && !readiness.isDependencyReady) {
+          throw conflict("Implementation handoff is unavailable while issue dependencies are blocked");
+        }
+        const [recipient] = await tx.select({
+          id: agents.id, companyId: agents.companyId, name: agents.name,
+          reportsTo: agents.reportsTo, status: agents.status, runtimeConfig: agents.runtimeConfig,
+        }).from(agents).where(and(
+          eq(agents.id, implementationHandoff.assigneeAgentId),
+          eq(agents.companyId, issueContext.companyId),
+        )).for("update");
+        if (!recipient) throw conflict("Implementation handoff agent is no longer available");
+        const invokability = await evaluateAgentInvokabilityFromDb(tx as unknown as Db, recipient);
+        if (!invokability.invokable) {
+          throw conflict("Implementation handoff agent is no longer invokable", {
+            reason: invokability.reason,
+            ...invokability.details,
+          });
+        }
+        if (!isHeartbeatWakeOnDemandEnabled(recipient)) {
+          throw conflict("Implementation handoff agent cannot receive on-demand work");
+        }
+        const handedOffIssue = await issueService(db).update(
+          args.issue.id,
+          {
+            status: "todo",
+            workMode: "standard",
+            assigneeAgentId: implementationHandoff.assigneeAgentId,
+            assigneeUserId: null,
+            actorUserId: args.actor.userId,
+          },
+          tx,
+          postCommitActivityPublications,
+        );
+        if (!handedOffIssue) throw conflict("Implementation handoff could not update the issue");
+        continuationIssue = {
+          id: handedOffIssue.id,
+          assigneeAgentId: handedOffIssue.assigneeAgentId ?? null,
+          assigneeUserId: handedOffIssue.assigneeUserId ?? null,
+          status: handedOffIssue.status,
+          workMode: handedOffIssue.workMode,
+        };
+        await args.mutationOptions?.afterResolveInTransaction?.(tx, acceptedInteraction);
+      } else if (isNativeCompletionReview(lockedCurrent)) {
         const otherPending = await tx.select({ id: issueThreadInteractions.id })
           .from(issueThreadInteractions).where(and(
             eq(issueThreadInteractions.companyId, issueContext.companyId),
@@ -5216,6 +5338,32 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      const implementationHandoff =
+        data.kind === "request_confirmation"
+          ? data.payload.implementationHandoff
+          : undefined;
+      if (implementationHandoff) {
+        const confirmationPayload = data.payload as RequestConfirmationInteraction["payload"];
+        if (
+          confirmationPayload.toolAction !== undefined ||
+          confirmationPayload.secretProposal !== undefined ||
+          confirmationPayload.qualityReview !== undefined ||
+          ("connectionAuthorization" in confirmationPayload && confirmationPayload.connectionAuthorization !== undefined)
+        ) {
+          throw unprocessable("Implementation handoff cannot be combined with another governed confirmation");
+        }
+        const planTarget = readAcceptedPlanConfirmationTarget(data.payload, issue.id);
+        if (
+          !planTarget || planTarget.key !== "plan" || planTarget.issueId !== issue.id ||
+          confirmationPayload.target?.type !== "issue_document"
+        ) {
+          throw unprocessable("Implementation handoff requires this issue's exact plan document target");
+        }
+        confirmationPayload.target = { ...confirmationPayload.target, issueId: issue.id };
+        data.resolverPolicy = "human_only";
+        data.continuationPolicy = "wake_assignee_on_accept";
+        confirmationPayload.supersedeOnUserComment = false;
+      }
       const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
         ? [data.payload] : data.kind === "request_item_verdicts"
           ? data.payload.items.filter(item => item.qualityReview) : [];
@@ -5259,7 +5407,7 @@ export function issueThreadInteractionService(
         .then((rows) => rows[0]?.interactionResolverGovernance ?? {});
       const policy = resolveInteractionPolicy({
         kind: data.kind,
-        requested: data.resolverPolicy,
+        requested: implementationHandoff ? "human_only" : data.resolverPolicy,
         governance,
         hasToolAction:
           data.kind === "request_confirmation" &&
@@ -5454,7 +5602,7 @@ export function issueThreadInteractionService(
               assigneeUserId: normalizedData.addresseeUserId, lock: true });
           }
           const [issueRow] = await tx
-            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
+            .select({ executionPolicy: issues.executionPolicy, status: issues.status, projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
             .from(issues)
             .where(
               and(
@@ -5484,6 +5632,32 @@ export function issueThreadInteractionService(
           }
           if (!issueRow || isTerminalIssueStatus(issueRow.status)) {
             throw conflict("Cannot create an interaction on a closed issue");
+          }
+          if (implementationHandoff && issueRow.conversationAgentId) {
+            throw unprocessable("Implementation handoff is unavailable for conversation-owned issues");
+          }
+          if (implementationHandoff) {
+            const [recipient] = await tx.select({
+              id: agents.id, companyId: agents.companyId, name: agents.name,
+              reportsTo: agents.reportsTo, status: agents.status, runtimeConfig: agents.runtimeConfig,
+            }).from(agents).where(eq(agents.id, implementationHandoff.assigneeAgentId));
+            if (!recipient || recipient.companyId !== issue.companyId) {
+              throw unprocessable("Implementation handoff agent must belong to the same company");
+            }
+            const invokability = await evaluateAgentInvokabilityFromDb(tx as unknown as Db, recipient);
+            if (!invokability.invokable) {
+              throw unprocessable("Implementation handoff agent must be invokable", {
+                reason: invokability.reason,
+                ...invokability.details,
+              });
+            }
+            if (!isHeartbeatWakeOnDemandEnabled(recipient)) {
+              throw unprocessable("Implementation handoff agent must allow on-demand work");
+            }
+            if (data.kind === "request_confirmation") {
+              data.payload.prompt = `Approve this plan and hand implementation to ${recipient.name}?`;
+              data.payload.implementationHandoff!.projectId = issueRow.projectId ?? null;
+            }
           }
           if (data.addresseeUserId) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
