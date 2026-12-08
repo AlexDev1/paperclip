@@ -6,15 +6,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   classifyPullRequest,
+  findUpstreamSync,
   findDependabotLockCommit,
   findMergedDependabotPull,
   isDependabotCommit,
   isGitHubSignedCommit,
   LOCKFILES,
   PROVIDER_LOCKFILES,
+  REPORT_LOCK_FILES,
 } from '../lockfile-trust.mjs';
 
 const repo = 'paperclipai/paperclip';
+const forkRepo = 'AlexDev1/paperclip';
 const base = { author: 'someuser', headRepo: repo, baseRepo: repo, headRef: 'fix/bug', dependabotLockCommits: {} };
 
 test('allows a pull request that does not change lock content', () => {
@@ -34,6 +37,95 @@ test('blocks a contributor change to the reporting-lock proof', () => {
   const result = classifyPullRequest({ ...base, changedPaths: ['tests/runner-e2e/report-lock.patch'] });
   assert.equal(result.allowed, false);
   assert.match(result.reason, /report-lock\.patch/);
+});
+
+test('trusts protected files only when they match the second parent from official upstream master', () => {
+  const head = 'b'.repeat(40);
+  const baseSha = 'a'.repeat(40);
+  const upstream = 'c'.repeat(40);
+  const setup = upstreamSyncFixture({ head, baseSha, upstream });
+  const result = findUpstreamSync(setup.input);
+  assert.equal(result?.allowed, true, JSON.stringify(setup.calls));
+  assert.equal(result?.writer, 'upstream-sync');
+  assert.ok(setup.calls.some((args) => args[0] === 'fetch' && args.includes('https://github.com/paperclipai/paperclip.git')));
+  assert.ok(setup.calls.some((args) => args[0] === 'fetch' && args.includes('--no-recurse-submodules')));
+  assert.ok(setup.calls.filter((args) => args[0] === 'ls-tree').every((args) =>
+    [...LOCKFILES, ...REPORT_LOCK_FILES].every((file) => args.includes(file))));
+});
+
+function upstreamSyncFixture({ head = 'b'.repeat(40), baseSha = 'a'.repeat(40), upstream = 'c'.repeat(40),
+  parents, candidateEntries, upstreamEntries, ancestryStatus = 1, upstreamMasterAncestorStatus = 0,
+  fetchFailure = false, fetchedMaster = 'e'.repeat(40) } = {}) {
+  const protectedFiles = [...LOCKFILES, ...REPORT_LOCK_FILES];
+  const entries = (objectId) => new Map(protectedFiles.map((file) => [file, { mode: '100644', object: objectId }]));
+  const defaultCandidateEntries = entries('d'.repeat(40));
+  const defaultUpstreamEntries = entries('d'.repeat(40));
+  const calls = [];
+  const formatEntries = (treeEntries) => [...treeEntries].map(([file, entry]) =>
+    `${entry.mode} ${entry.type ?? 'blob'} ${entry.object}\t${file}\0`).join('');
+  const runGit = (_command, args) => {
+    calls.push(args);
+    if (args[0] === 'rev-list') return parents ?? `${head} ${baseSha} ${upstream}`;
+    if (args[0] === 'ls-tree') return formatEntries(args[2] === head ? candidateEntries ?? defaultCandidateEntries : upstreamEntries ?? defaultUpstreamEntries);
+    if (args[0] === 'fetch') {
+      if (fetchFailure) throw new Error('network unavailable');
+      return '';
+    }
+    if (args[0] === 'rev-parse') return fetchedMaster;
+    throw new Error(`unexpected git call: ${args.join(' ')}`);
+  };
+  const runGitStatus = (args) => {
+    calls.push(args);
+    if (args[0] !== 'merge-base') throw new Error(`unexpected git status call: ${args.join(' ')}`);
+    return args[3] === baseSha ? ancestryStatus : upstreamMasterAncestorStatus;
+  };
+  return {
+    calls,
+    candidateEntries: candidateEntries ?? defaultCandidateEntries,
+    upstreamEntries: upstreamEntries ?? defaultUpstreamEntries,
+    input: { changedPaths: ['pnpm-lock.yaml'], eventName: 'pull_request', repository: forkRepo,
+      headRepo: forkRepo, baseRef: 'develop', baseSha, headSha: head, runGit, runGitStatus },
+  };
+}
+
+test('blocks mismatched, missing, or non-regular protected upstream files', () => {
+  const mismatch = upstreamSyncFixture();
+  mismatch.upstreamEntries.set('pnpm-lock.yaml', { mode: '100644', object: 'f'.repeat(40) });
+  assert.equal(findUpstreamSync(mismatch.input), null);
+  assert.equal(mismatch.calls.some((args) => args[0] === 'fetch'), false);
+
+  const missing = upstreamSyncFixture();
+  missing.upstreamEntries.delete('tests/runner-e2e/report-lock.patch');
+  assert.equal(findUpstreamSync(missing.input), null);
+
+  const symlink = upstreamSyncFixture();
+  symlink.upstreamEntries.set('pnpm-lock.yaml', { mode: '120000', object: 'd'.repeat(40) });
+  assert.equal(findUpstreamSync(symlink.input), null);
+});
+
+test('fails closed on fetch, ancestry, and repository-context errors', () => {
+  for (const context of [
+    { repository: 'paperclipai/paperclip' },
+    { baseRef: 'master' },
+    { eventName: 'workflow_dispatch' },
+    { headRepo: 'someone/paperclip' },
+  ]) {
+    const fixture = upstreamSyncFixture();
+    assert.equal(findUpstreamSync({ ...fixture.input, ...context }), null);
+    assert.equal(fixture.calls.length, 0);
+  }
+
+  for (const fixture of [
+    upstreamSyncFixture({ ancestryStatus: 0 }),
+    upstreamSyncFixture({ ancestryStatus: 128 }),
+    upstreamSyncFixture({ upstreamMasterAncestorStatus: 1 }),
+    upstreamSyncFixture({ parents: `${'b'.repeat(40)} ${'a'.repeat(40)} ${'c'.repeat(40)} ${'f'.repeat(40)}` }),
+    upstreamSyncFixture({ parents: `${'b'.repeat(40)} ${'f'.repeat(40)} ${'c'.repeat(40)}` }),
+    upstreamSyncFixture({ fetchFailure: true }),
+    upstreamSyncFixture({ fetchedMaster: 'not-a-commit' }),
+  ]) {
+    assert.equal(findUpstreamSync(fixture.input), null);
+  }
 });
 
 test('blocks a contributor branch named like the refresh branch', () => {
@@ -176,7 +268,7 @@ function runPrCheck(build) {
     };
     git('init', '-q');
     const baseSha = commit('base', { 'pnpm-lock.yaml': 'lock: base\n', 'package.json': '{}\n' });
-    const { author, commits } = build(commit);
+    const { author, commits } = build(commit, git);
     const bin = path.join(root, '.bin');
     execFileSync('mkdir', [bin]);
     writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\nprintf "%s\\n" "$GH_STUB_OUTPUT"\n');
@@ -203,6 +295,16 @@ test('pr command admits a Dependabot lockfile after a later non-lockfile commit'
   });
   assert.equal(result.status, 0, result.stdout);
   assert.match(result.output, /^writer=dependabot$/m);
+});
+
+test('pr command treats a renamed protected lockfile as a removal', () => {
+  const result = runPrCheck((commit, git) => {
+    git('mv', 'pnpm-lock.yaml', 'moved-lock.yaml');
+    commit('maintainer', {});
+    return { author: 'maintainer', commits: [] };
+  });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stdout, /Do not commit pnpm-lock\.yaml/);
 });
 
 test('pr command blocks a lockfile edited after the Dependabot commit', () => {

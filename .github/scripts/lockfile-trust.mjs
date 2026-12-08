@@ -5,11 +5,13 @@
  * Decides who may change the dependency locks (LOCKFILES). Only trusted environments write them:
  * - the lockfile refresh workflow (`chore/refresh-lockfile`, opened by github-actions[bot]),
  * - Dependabot, when the exact bytes of each lockfile it changes come from a verified Dependabot commit.
+ * - an upstream sync PR in AlexDev1/paperclip, when every protected file is identical to the
+ *   official upstream merge parent and that commit is reachable from freshly fetched upstream master.
  *
  * The reporting-lock proof (`tests/runner-e2e/report-lock.json` and `.patch`) can rewrite the
  * lock that paid evaluation jobs install, so it counts as lock content too. Only the refresh
- * workflow writes it. After a verified Dependabot lockfile merges, the refresh workflow renews
- * the proof for it.
+ * workflow generates new proof bytes. An upstream sync may carry the exact proof bytes already
+ * present in its official upstream parent.
  *
  * Keep this file free of imports outside node:*. The PR policy job runs the copy from the current
  * base-branch tip, so a pull request cannot rewrite the check that judges it.
@@ -41,6 +43,7 @@ export const REFRESH_PR_AUTHOR = 'github-actions[bot]';
 // GitHub commits and signs Dependabot commits as web-flow. A verified signature proves only who
 // committed, and anyone can set the author field, so require GitHub as the committer as well.
 export const GITHUB_COMMITTER_LOGIN = 'web-flow';
+const UPSTREAM_REPOSITORY = 'https://github.com/paperclipai/paperclip.git';
 
 const RECREATE_HINT = 'Comment `@dependabot recreate` so Dependabot rebuilds the lockfile, instead of merging or editing it by hand.';
 
@@ -105,6 +108,65 @@ export function classifyPullRequest({ changedPaths, author, headRepo, baseRepo, 
     reason: `Do not commit ${files.join(', ')} in pull requests. CI owns lockfile updates.` };
 }
 
+function protectedTreeEntries(runGit, revision) {
+  const protectedFiles = [...LOCKFILES, ...REPORT_LOCK_FILES];
+  const output = runGit('git', ['ls-tree', '-rz', revision, '--', ...protectedFiles]);
+  const entries = new Map();
+  for (const entry of output.split('\0').filter(Boolean)) {
+    const match = /^(\d{6}) (blob|commit|tree) ([a-f0-9]{40})\t(.+)$/.exec(entry);
+    if (!match || (match[1] !== '100644' && match[1] !== '100755') || match[2] !== 'blob' || entries.has(match[4])) return null;
+    entries.set(match[4], { mode: match[1], object: match[3] });
+  }
+  if (entries.size !== protectedFiles.length || protectedFiles.some((file) => !entries.has(file))) return null;
+  return entries;
+}
+
+function gitExitStatus(args) {
+  try {
+    execFileSync('git', args, { stdio: 'ignore', timeout: 15_000 });
+    return 0;
+  } catch (error) {
+    return Number.isInteger(error.status) ? error.status : 128;
+  }
+}
+
+/**
+ * Admit lock content in a fork PR only when it is unchanged from the official upstream
+ * master parent of a two-parent merge commit based on the exact trusted branch tip.
+ */
+export function findUpstreamSync({ changedPaths, eventName, repository, headRepo, baseRef, baseSha, headSha,
+  runGit = run, runGitStatus = gitExitStatus }) {
+  const protectedFiles = [...LOCKFILES, ...REPORT_LOCK_FILES];
+  const hasProtectedChanges = protectedFiles.some((file) => changedPaths.includes(file));
+  if (!hasProtectedChanges || eventName !== 'pull_request' || repository !== 'AlexDev1/paperclip' ||
+      headRepo !== repository || baseRef !== 'develop' ||
+      !/^[a-f0-9]{40}$/.test(baseSha) || !/^[a-f0-9]{40}$/.test(headSha)) return null;
+
+  try {
+    const parents = runGit('git', ['rev-list', '--parents', '-n', '1', headSha]).split(/\s+/);
+    if (parents.length !== 3 || parents[0] !== headSha || parents[1] !== baseSha) return null;
+    const upstreamSha = parents[2];
+    if (!/^[a-f0-9]{40}$/.test(upstreamSha)) return null;
+    const alreadyInBase = runGitStatus(['merge-base', '--is-ancestor', upstreamSha, baseSha]);
+    if (alreadyInBase !== 1) return null;
+
+    const candidateEntries = protectedTreeEntries(runGit, headSha);
+    const upstreamEntries = protectedTreeEntries(runGit, upstreamSha);
+    if (!candidateEntries || !upstreamEntries || protectedFiles.some((file) => {
+      const candidate = candidateEntries.get(file);
+      const upstream = upstreamEntries.get(file);
+      return candidate.mode !== upstream.mode || candidate.object !== upstream.object;
+    })) return null;
+
+    runGit('git', ['fetch', '--no-tags', '--no-recurse-submodules', UPSTREAM_REPOSITORY, 'refs/heads/master'], { timeout: 90_000 });
+    const upstreamMaster = runGit('git', ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']);
+    if (!/^[a-f0-9]{40}$/.test(upstreamMaster) || runGitStatus(['merge-base', '--is-ancestor', upstreamSha, upstreamMaster]) !== 0) return null;
+    return { allowed: true, writer: 'upstream-sync', reason: `Protected files match official upstream master commit ${upstreamSha}.` };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * True when GitHub created and signed the commit, as it does when it merges a pull request.
  * @param {any} commit Response of GET /repos/{repo}/commits/{sha}.
@@ -157,7 +219,7 @@ function checkPullRequest() {
   const headSha = required('HEAD_SHA');
   const author = required('PR_AUTHOR');
   // Diff against the merge base so recent base-branch commits are not counted as PR changes.
-  const changedPaths = run('git', ['diff', '--name-only', `${baseSha}...${headSha}`]).split('\n').filter(Boolean);
+  const changedPaths = run('git', ['diff', '--no-renames', '--name-only', `${baseSha}...${headSha}`]).split('\n').filter(Boolean);
 
   const dependabotLockCommits = {};
   const changedLockfiles = LOCKFILES.filter((file) => changedPaths.includes(file));
@@ -176,10 +238,16 @@ function checkPullRequest() {
     changedPaths, author, headRepo: process.env.HEAD_REPO ?? '', baseRepo: repository,
     headRef: process.env.HEAD_REF ?? '', dependabotLockCommits,
   });
-  console.log(result.reason);
-  writeOutputs({ writer: result.writer });
-  if (!result.allowed) {
-    console.log(`::error title=Untrusted lockfile change::${result.reason}`);
+  const upstreamSync = result.allowed ? null : findUpstreamSync({
+    changedPaths, eventName: process.env.GITHUB_EVENT_NAME, repository,
+    headRepo: process.env.HEAD_REPO ?? '', baseRef: process.env.GITHUB_BASE_REF ?? '',
+    baseSha, headSha,
+  });
+  const finalResult = upstreamSync ?? result;
+  console.log(finalResult.reason);
+  writeOutputs({ writer: finalResult.writer });
+  if (!finalResult.allowed) {
+    console.log(`::error title=Untrusted lockfile change::${finalResult.reason}`);
     process.exitCode = 1;
   }
 }
