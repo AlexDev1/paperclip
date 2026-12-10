@@ -176,7 +176,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
-      <MarkdownBody className={ownMessage ? "paperclip-markdown-on-accent" : undefined}
+      <MarkdownBody className={cn("chat-message-markdown", ownMessage && "paperclip-markdown-on-accent")}
         softBreaks linkIssueReferences onImageClick={onImageClick}>
         {text}
       </MarkdownBody>

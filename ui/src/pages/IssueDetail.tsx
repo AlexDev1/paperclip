@@ -2651,6 +2651,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const replyDisplayRef = useOnboardingReplyDisplay(onboardingAnalyticsUserId, issueId, linkedRuns, comments, welcomeChoice);
   const savedThread = (
     <div
+      data-chat-typography=""
       ref={replyDisplayRef}
       className={
         classicTaskInterfaceEnabled

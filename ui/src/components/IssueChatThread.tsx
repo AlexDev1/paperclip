@@ -1065,7 +1065,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   return (
     <WorkspaceFileMarkdownBody
       className={cn(
-        "text-sm leading-6",
+        "chat-message-markdown text-sm leading-6",
         onAccent && "paperclip-markdown-on-accent",
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
@@ -5552,7 +5552,7 @@ const IssueChatComposer = forwardRef<
         }
         fileDropTarget="parent"
         bordered={false}
-        contentClassName="max-h-(--sz-28dvh) overflow-y-auto pr-1 pb-2 text-sm scrollbar-auto-hide"
+        contentClassName="chat-composer-editor max-h-(--sz-28dvh) overflow-y-auto pr-1 pb-2 text-sm scrollbar-auto-hide"
       />
 
       {coachVisible && plainNameCandidate ? (

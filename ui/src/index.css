@@ -2536,6 +2536,26 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
    light and dark instead of pinning the old Catppuccin #1e1e2e/#cdd6f4 in
    both modes. Override prose CSS variables so prose-invert can't revert to
    defaults. */
+/* Authored chat text and the editable surface share a scale in both themes. */
+[data-chat-typography] :is(.chat-message-markdown, .chat-composer-editor) {
+  --chat-text-size: var(--text-lg);
+  --chat-text-leading: calc(var(--text-lg) * var(--text-lg--line-height));
+  --chat-code-size: var(--text-base);
+  --chat-code-block-foreground: var(--foreground);
+  font-family: var(--font-sans);
+  overflow-wrap: anywhere;
+}
+
+[data-chat-typography] .chat-composer-editor:is(.paperclip-mdxeditor-content, textarea) {
+  font-size: var(--chat-text-size);
+  line-height: var(--chat-text-leading);
+}
+
+[data-chat-typography] .chat-composer-editor :is(code, .cm-content) {
+  font-family: var(--font-paper-mono);
+  font-size: var(--chat-code-size);
+}
+
 .paperclip-markdown {
   --tw-prose-pre-bg: var(--muted);
   --tw-prose-pre-code: var(--foreground);
@@ -2552,14 +2572,14 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   color: var(--foreground) !important;
   padding: 0.5rem 0.65rem !important;
   margin: 0.4rem 0 !important;
-  font-size: 1em !important;
+  font-size: var(--chat-code-size, 1em) !important;
   overflow-x: auto;
   white-space: pre;
 }
 
 .paperclip-markdown code {
   font-family: var(--font-mono);
-  font-size: 1em;
+  font-size: var(--chat-code-size, 1em);
 }
 
 .paperclip-markdown pre code {
@@ -2651,8 +2671,8 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
 
 .paperclip-markdown {
   color: var(--foreground);
-  font-size: 0.9375rem;
-  line-height: 1.6;
+  font-size: var(--chat-text-size, 0.9375rem);
+  line-height: var(--chat-text-leading, 1.6);
 }
 
 .paperclip-markdown.paperclip-markdown-on-accent {
@@ -4418,12 +4438,18 @@ html:has(.design-proposal-theme) [data-conversation-typography] :where(
 html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="final"] { color: var(--foreground); }
 html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="human"] { color: var(--conversation-human-foreground); }
 html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown {
+  font-size: var(--chat-text-size, inherit);
+  line-height: var(--chat-text-leading, inherit);
+  color: inherit;
+}
+html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, strong, b, em, th, td) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
+  letter-spacing: normal;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, code, strong, b, em, th, td) {
-  font-size: inherit;
+html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown code {
+  font-size: var(--chat-code-size, inherit);
   line-height: inherit;
   color: inherit;
   letter-spacing: normal;
@@ -4433,9 +4459,9 @@ html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markd
 /* Existing shared code-block rules use !important; retain their layout while
    allowing authored message and diagnostic roles to own size and contrast. */
 html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown pre {
-  font-size: inherit !important;
+  font-size: var(--chat-code-size, inherit) !important;
   line-height: inherit;
-  color: inherit !important;
+  color: var(--chat-code-block-foreground, inherit) !important;
 }
 html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(a, a:hover, a:focus-visible) { color: inherit; }
 html:has(.design-proposal-theme) [data-conversation-typography] .shimmer-text {
@@ -5362,7 +5388,10 @@ html:not(.dark) .coordinator-sidebar {
 }
 .coordinator-workspace [data-conversation-text] { font-size: var(--coordinator-body-size); line-height: var(--coordinator-body-leading); }
 .coordinator-workspace [data-conversation-text="progress"] { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
-.coordinator-workspace [data-conversation-text] .paperclip-markdown { font-size: inherit; line-height: inherit; }
+.coordinator-workspace [data-conversation-text] .paperclip-markdown {
+  font-size: var(--chat-text-size, inherit);
+  line-height: var(--chat-text-leading, inherit);
+}
 .coordinator-workspace [data-conversation-text="human"] { background: var(--bubble-human-bg); color: var(--bubble-human-fg); }
 .coordinator-workspace [data-question-answer] { background: var(--card); }
 .dark .coordinator-workspace [data-question-answer] { background: var(--muted); }

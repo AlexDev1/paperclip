@@ -414,9 +414,10 @@ tasks remain available. The Typography **Conversation playback** story uses the
 same controller; Conversation styles and Conversation type spec retain the
 72-state catalog for detailed inspection.
 
-Conversation typography is now consolidated inside explicit shared thread and
-composer regions under the proposal theme: body text is 14px/20px and metadata
-is 12px/16px. Human messages retain blue bubbles with white text. Final agent
+Authored messages and the composer input use Inter Variable at 18px/28px in
+the task chat, Classic Task Interface and personal agent chat across both
+themes. Proposal metadata uses 12px/16px. Human messages retain blue bubbles
+with white text. Final agent
 responses use foreground; commentary, reasoning, activity labels and metadata
 use muted foreground without extra opacity tiers. Interactive metadata
 returns to white text with a subtle neutral background on hover or keyboard
@@ -432,14 +433,14 @@ Completed tools return to muted metadata. Runner preparation and transcript
 loading placeholders are omitted from the normal live tail; actionable queues,
 recovery and failure messages remain. Explicit final-channel text is foreground while
 streaming; unclassified/progress deltas stay muted. Reduced motion disables
-tool shimmer and word fades. Markdown headings stay 14px
-normal and retain their semantic elements and spacing; final-response headings
-use foreground. Explicit strong emphasis remains semibold. Authored code follows
-14px body text; diagnostic output follows 12px metadata in Paper Mono. Links
+tool shimmer and word fades. Proposal Markdown headings follow the body size
+and retain their semantic elements, normal weight and spacing. Final-response headings
+use foreground. Explicit strong emphasis remains semibold. Authored inline and fenced code use
+Paper Mono at 16px with a monospace fallback. Proposal diagnostic output follows
+12px metadata in Paper Mono. Links
 inherit color and remain underlined. Semantic status accents, action-button
 variants and keyboard-focus treatments remain meaningful exceptions. Standalone
-Markdown outside conversation regions retains its existing scale. Removing the
-proposal theme restores ordinary conversation styling.
+Markdown outside conversation regions retains its existing scale.
 
 Only normal (400) and semibold (600) are part of this proposal. Medium recipes
 resolve to normal; bold recipes resolve to semibold. The size ramp is nano
