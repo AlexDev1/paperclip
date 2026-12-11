@@ -633,6 +633,71 @@ pnpm paperclipai dashboard get
 
 See full command reference in `doc/CLI.md`.
 
+### Import issues from Beads
+
+Use the importer for a one-time transfer into an existing Paperclip project.
+Use the project's full UUID and a Paperclip Board API key in
+`PAPERCLIP_API_KEY`. Set `--source-key` to a stable name for the Beads source
+and keep the same name for every retry, even if the checkout moves.
+
+```sh
+node scripts/import-beads.mjs --repo /path/to/source-repo \
+  --api-base http://localhost:3100 --project PROJECT_UUID \
+  --source-key source-repo --state /path/to/import-state.json
+```
+
+Use a version of `bd` compatible with the source repository. The command
+above compares a read-only export with the Beads issue list. Review the
+preview, then run the same command with `--apply` to write to the selected
+project. The first apply saves the verified source snapshot beside the
+state file and later retries reuse it. Keep both files in a private
+directory outside Git.
+
+For an existing export, add `--snapshot /path/to/issues.jsonl` to both
+commands. The import then covers that file. Keep it unchanged until the
+migration is complete.
+
+Retry an interrupted import with the same arguments, state file and Board
+account. Let one operator run the import and pause edits to affected fields
+while it writes. Keep the import marker in each issue description so a
+retry can find tasks after Paperclip's request keys expire. The importer
+leaves issues unassigned and matches Beads labels to existing company
+labels by exact name. It keeps tasks blocked when there is a confirmed
+unresolved dependency or an explicit unblock action for the Board. It
+reports conflicts and preserves other label names and unsupported source
+values as text.
+
+### Create a project and import its issues
+
+Use `--create-project`, `--company`, and `--workspace-ref` to create a
+private project with a primary local workspace. `--repo` must resolve to a
+Git checkout on the requested branch. Use the full UUID of an existing
+Paperclip company. The Paperclip server must be able to open the same local
+checkout path. Set `--visibility open` explicitly if the project should be
+visible to the company.
+
+```sh
+node scripts/import-beads.mjs --repo /path/to/source-repo \
+  --api-base http://localhost:3100 --company COMPANY_UUID \
+  --create-project 'Project name' --workspace-ref develop \
+  --source-key source-repo --state /path/to/import-state.json \
+  --api-key-stdin < /path/to/board-api.key
+```
+
+Review the project name, company, visibility, workspace path, branch, and
+issue counts in the preview. Add `--apply` to the same command to create the
+project and workspace, verify their settings, and import the issues. The
+target API must support creating a project with a primary workspace and an
+idempotency key in one request.
+
+Retry with the same options, state file, snapshot, and Board account. Keep
+the project source marker in its description. Use one Board account for
+each source and company. Name collision checks cover projects that account
+can read, including archived projects. The importer reports a collision or
+a settings mismatch for review before proceeding. Historical
+Beads gates are included in the source reconciliation and retain their
+original type in the imported issue.
+
 ## More documentation
 
 Background on how each area works. These can be out of date; the code and its

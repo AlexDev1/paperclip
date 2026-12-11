@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { open, readFile, rename, mkdir, rm, realpath, link } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,19 +10,49 @@ const CREATE_KEY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 1000;
 const MARKER_KEY = "beads.import";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+let activeApiKeyForRedaction;
+
+function redactSecret(value, apiKey) {
+  if (typeof value === "string") return apiKey ? value.split(apiKey).join("[REDACTED]") : value;
+  if (Array.isArray(value)) return value.map((entry) => redactSecret(entry, apiKey));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
+      redactSecret(key, apiKey),
+      redactSecret(entry, apiKey),
+    ]));
+  }
+  return value;
+}
+
+export function safeJson(value, apiKey) {
+  return JSON.stringify(redactSecret(value, apiKey));
+}
+
+export function resolveApiKey(options, { env = process.env, stdinText } = {}) {
+  const apiKey = options.apiKeyStdin ? String(stdinText ?? "").replace(/(?:\r?\n)+$/, "") : env.PAPERCLIP_API_KEY;
+  if (typeof apiKey !== "string" || !apiKey.trim()) {
+    throw new Error(options.apiKeyStdin ? "PAPERCLIP_API_KEY stdin input is empty" : "PAPERCLIP_API_KEY is required");
+  }
+  return apiKey;
+}
 
 export function helpText() {
-  return `Usage: node scripts/import-beads.mjs --repo PATH --project UUID --api-base URL --source-key KEY --state PATH [options]
+  return `Usage: node scripts/import-beads.mjs --repo PATH (--project UUID | --create-project NAME --company UUID --workspace-ref REF) --api-base URL --source-key KEY --state PATH [options]
 
 Required:
   --repo PATH         Beads checkout (read-only source)
-  --project UUID      Existing Paperclip project UUID
+  --project UUID      Existing Paperclip project UUID (existing-project mode)
+  --create-project NAME  Create or resume a marked Paperclip project
+  --company UUID      Company for project provisioning
+  --workspace-ref REF Local Git branch to configure as workspace ref
   --api-base URL      Paperclip API base URL, for example http://127.0.0.1:3100
   --source-key KEY    Stable, explicit identity for this source repository
   --state PATH        Durable JSON progress file, outside the Beads checkout
 
 Options:
   --snapshot PATH     Read this existing, immutable Beads JSONL export instead of running bd
+  --visibility VALUE  Project visibility: private (default) or open
+  --api-key-stdin     Read PAPERCLIP_API_KEY from stdin instead of the environment
   --apply             Write changes; without it, run a read-only preview
   --help              Show this help
 
@@ -38,11 +69,13 @@ The active bd where --json database path must resolve inside the selected checko
 export function parseArgs(args) {
   const values = {};
   let apply = false;
+  let apiKeyStdin = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--help" || arg === "-h") return { help: true };
     if (arg === "--apply") { apply = true; continue; }
-    if (["--repo", "--project", "--api-base", "--source-key", "--state", "--snapshot"].includes(arg)) {
+    if (arg === "--api-key-stdin") { apiKeyStdin = true; continue; }
+    if (["--repo", "--project", "--create-project", "--company", "--workspace-ref", "--visibility", "--api-base", "--source-key", "--state", "--snapshot"].includes(arg)) {
       const value = args[i + 1];
       if (!value || value.startsWith("--")) throw new Error(`${arg} requires a value`);
       if (values[arg.slice(2)]) throw new Error(`${arg} was provided more than once`);
@@ -52,19 +85,36 @@ export function parseArgs(args) {
     }
     throw new Error(`Unknown option: ${arg}`);
   }
-  for (const name of ["repo", "project", "api-base", "source-key", "state"]) {
+  for (const name of ["repo", "api-base", "source-key", "state"]) {
     if (!values[name]) throw new Error(`Missing required option --${name}`);
   }
-  if (!UUID_RE.test(values.project)) throw new Error("--project must be a full Paperclip project UUID");
+  const createMode = Boolean(values["create-project"]);
+  if (createMode && values.project) throw new Error("--project and --create-project are mutually exclusive");
+  if (createMode) {
+    if (!values.company || !values["workspace-ref"]) throw new Error("--create-project requires --company UUID and --workspace-ref REF");
+    if (!UUID_RE.test(values.company)) throw new Error("--company must be a full Paperclip company UUID");
+    if (!values["create-project"].trim()) throw new Error("--create-project NAME must not be empty");
+    if (!values["workspace-ref"].trim()) throw new Error("--workspace-ref REF must not be empty");
+  } else if (values.company || values["workspace-ref"] || values.visibility) {
+    throw new Error("--company, --workspace-ref, and --visibility require --create-project");
+  } else if (!values.project) {
+    throw new Error("Choose either --project UUID or --create-project NAME");
+  }
+  if (values.project && !UUID_RE.test(values.project)) throw new Error("--project must be a full Paperclip project UUID");
+  const visibility = values.visibility ?? "private";
+  if (visibility !== "private" && visibility !== "open") throw new Error("--visibility must be private or open");
   if (values["source-key"].length > 120 || /[\x00-\x20]/.test(values["source-key"])) {
     throw new Error("--source-key must be 1–120 non-whitespace characters");
   }
   let apiUrl;
   try { apiUrl = new URL(values["api-base"]); } catch { throw new Error("--api-base must be an absolute URL"); }
   if (!['http:', 'https:'].includes(apiUrl.protocol)) throw new Error("--api-base must use HTTP or HTTPS");
+  if (apiUrl.username || apiUrl.password) throw new Error("Credentials are not allowed in --api-base");
+  if (apiUrl.search || apiUrl.hash) throw new Error("--api-base must not include a query or fragment");
   return {
     repo: resolve(values.repo), project: values.project, apiBase: apiUrl.href.replace(/\/$/, ""),
     sourceKey: values["source-key"], state: resolve(values.state), snapshot: values.snapshot ? resolve(values.snapshot) : undefined, apply,
+    createProject: values["create-project"], company: values.company, workspaceRef: values["workspace-ref"], visibility, apiKeyStdin,
   };
 }
 
@@ -102,11 +152,43 @@ function idsFromList(text) {
   return rows.map((row) => row?.id ?? row?.issue_id).filter((id) => typeof id === "string").sort();
 }
 
+function childEnvironment({ git = false } = {}) {
+  const env = { ...process.env };
+  delete env.PAPERCLIP_API_KEY;
+  if (git) {
+    delete env.GIT_DIR;
+    delete env.GIT_COMMON_DIR;
+    delete env.GIT_WORK_TREE;
+  }
+  return env;
+}
+
 function runBd(repo, args) {
-  const result = spawnSync("bd", ["--readonly", "-C", repo, ...args], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
-  if (result.error) throw new Error(`Could not run bd: ${result.error.message}`);
+  const result = spawnSync("bd", ["--readonly", "-C", repo, ...args], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024, env: childEnvironment() });
+  if (result.error && result.status == null) throw new Error(`Could not run bd: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`bd ${args[0]} failed (${result.status}): ${(result.stderr || result.stdout).trim()}`);
   return result.stdout;
+}
+
+function runGit(repo, args) {
+  const result = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 1024 * 1024, env: childEnvironment({ git: true }) });
+  if (result.error && result.status == null) throw new Error(`Could not run git: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(`git ${args[0]} failed (${result.status}): ${(result.stderr || result.stdout).trim()}`);
+  return result.stdout.trim();
+}
+
+export async function verifyProvisionCheckout(repo, ref) {
+  const repoPath = await realpath(repo);
+  const gitRoot = await realpath(runGit(repoPath, ["rev-parse", "--show-toplevel"]));
+  if (gitRoot !== repoPath) throw new Error(`--repo must be the Git checkout root (${repoPath}); git reports ${gitRoot}`);
+  if (!ref) throw new Error("--workspace-ref must name a local branch");
+  runGit(repoPath, ["check-ref-format", `refs/heads/${ref}`]);
+  let branch;
+  try { branch = runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]); }
+  catch { throw new Error("Workspace checkout has detached HEAD; switch to the requested local branch before provisioning."); }
+  if (branch !== ref) throw new Error(`Workspace checkout is on ${branch}; requested --workspace-ref ${ref}. Switch branches explicitly before provisioning.`);
+  runGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${ref}^{commit}`]);
+  return { cwd: repoPath, ref };
 }
 
 export async function verifyBeadsLocation(repo, runBdImpl = runBd) {
@@ -131,7 +213,8 @@ export async function readBeadsSnapshot(repo, runBdImpl = runBd) {
   const location = await verifyBeadsLocation(repo, runBdImpl);
   const exportText = runBdImpl(location.repoPath, ["export"]);
   const rows = parseExport(exportText);
-  const listText = runBdImpl(location.repoPath, ["list", "--all", "--limit", "0", "--json", "--skip-labels", "--no-pager"]);
+  const listArgs = ["list", "--all", "--limit", "0", "--json", "--skip-labels", "--no-pager", "--include-gates"];
+  const listText = runBdImpl(location.repoPath, listArgs);
   const exportedIds = rows.map((row) => row.id).sort();
   const listedIds = idsFromList(listText);
   if (new Set(listedIds).size !== listedIds.length) throw new Error("bd list returned duplicate IDs");
@@ -162,6 +245,11 @@ function sourceMarker(sourceKey, issueId) {
 function descriptionMarker(projectId, sourceKey, issueId) {
   const digest = createHash("sha256").update(`${projectId}\0${sourceKey}\0${issueId}`).digest("hex");
   return `<!-- paperclip-beads-import:v1:${digest} -->`;
+}
+
+function projectProvisionMarker(companyId, sourceKey) {
+  const digest = createHash("sha256").update(`${companyId}\0${sourceKey}`).digest("hex");
+  return `<!-- paperclip-beads-project:v1:${digest} -->`;
 }
 
 function escapeReservedMarkerLines(description) {
@@ -273,11 +361,11 @@ function commentBody(comment) {
   return `${prefix}\n\n${body}`;
 }
 
-async function responseJson(response, method, path) {
+async function responseJson(response, method, path, apiKey) {
   const text = await response.text();
   let body;
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
-  if (!response.ok) throw new Error(`${method} ${path} returned HTTP ${response.status}: ${typeof body === "string" ? body : JSON.stringify(body)}`);
+  if (!response.ok) throw new Error(`${method} ${path} returned HTTP ${response.status}: ${safeJson(typeof body === "string" ? body : body, apiKey)}`);
   return body;
 }
 
@@ -288,14 +376,26 @@ function issueRows(body) {
   throw new Error("Paperclip issue-list response had an unexpected shape");
 }
 
-async function runRequest(ctx, method, path, body) {
+async function runRequest(ctx, method, path, body, extraHeaders = {}) {
   const init = { method, headers: { authorization: `Bearer ${ctx.apiKey}`, accept: "application/json" } };
   if (body !== undefined) {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(body);
   }
-  const response = await ctx.fetchImpl(new URL(path, `${ctx.apiBase}/`), init);
-  return responseJson(response, method, path);
+  Object.assign(init.headers, extraHeaders);
+  const response = await apiFetch(ctx, path, init);
+  return responseJson(response, method, path, ctx.apiKey);
+}
+
+async function apiFetch(ctx, path, init) {
+  const url = new URL(path, `${ctx.apiBase}/`);
+  const allowedOrigin = ctx.apiOrigin ?? new URL(ctx.apiBase).origin;
+  if (url.origin !== allowedOrigin) throw new Error(`Refusing authenticated request outside selected API origin ${allowedOrigin}`);
+  const response = await ctx.fetchImpl(url, { ...init, redirect: "manual" });
+  if (response.redirected || (response.status >= 300 && response.status < 400)) {
+    throw new Error(`Paperclip API redirect refused for ${url.pathname}; credentials are restricted to ${allowedOrigin}`);
+  }
+  return response;
 }
 
 async function listProjectIssues(ctx, companyId, projectId) {
@@ -307,10 +407,10 @@ async function listProjectIssues(ctx, companyId, projectId) {
   for (;;) {
     const query = new URLSearchParams({ projectId, includeArchived: "true", limit: String(PAGE_SIZE), offset: String(offset), sortField: "id", sortDir: "asc" });
     const path = `/api/companies/${encodeURIComponent(companyId)}/issues?${query}`;
-    const response = await ctx.fetchImpl(new URL(path, `${ctx.apiBase}/`), {
+    const response = await apiFetch(ctx, path, {
       headers: { authorization: `Bearer ${ctx.apiKey}`, accept: "application/json" },
     });
-    const data = await responseJson(response, "GET", path);
+    const data = await responseJson(response, "GET", path, ctx.apiKey);
     const page = issueRows(data);
     for (const issue of page) {
       if (!issue?.id || seenIds.has(issue.id)) throw new Error("Paperclip project pagination repeated or omitted an issue ID; refusing an incomplete marker scan");
@@ -380,6 +480,208 @@ async function validateIdentityAndTarget(ctx, options, state) {
   if (state.identity?.userId && state.identity.userId !== identity.userId) throw new Error(`Resume refused: Board user changed from ${state.identity.userId} to ${identity.userId}; comment authorship must remain stable`);
   if (state.projectId && state.projectId !== project.id) throw new Error("Resume refused: target project changed");
   return { identity, project };
+}
+
+function assertBoardCompanyAccess(identity, companyId, state = {}) {
+  if (!identity?.userId || !Array.isArray(identity.companyIds)) throw new Error("Paperclip credential is not a Board user credential (GET /api/cli-auth/me failed identity checks)");
+  const memberships = Array.isArray(identity.memberships) ? identity.memberships : [];
+  const companyMembership = memberships.find((membership) => membership.companyId === companyId && membership.status === "active");
+  if (companyMembership?.membershipRole === "viewer" && identity.isInstanceAdmin !== true) throw new Error(`Board user ${identity.userId} has viewer access to company ${companyId}; provisioning requires write access`);
+  if (!(identity.isInstanceAdmin === true || identity.companyIds.includes(companyId) || companyMembership)) throw new Error(`Board identity ${identity.userId} does not have confirmed access to company ${companyId}`);
+  if (state.identity?.userId && state.identity.userId !== identity.userId) throw new Error(`Resume refused: Board user changed from ${state.identity.userId} to ${identity.userId}`);
+  return identity;
+}
+
+function projectProvisionSettings(options, checkout) {
+  const marker = projectProvisionMarker(options.company, options.sourceKey);
+  const workspace = {
+    name: "Primary",
+    sourceType: "local_path",
+    cwd: checkout.cwd,
+    repoRef: checkout.ref,
+    defaultRef: checkout.ref,
+    isPrimary: true,
+  };
+  const project = {
+    name: options.createProject.trim(),
+    description: marker,
+    visibility: options.visibility ?? "private",
+    workspace,
+  };
+  const fingerprint = snapshotHash(JSON.stringify({ companyId: options.company, sourceKey: options.sourceKey, apiOrigin: new URL(options.apiBase).origin, ...project }));
+  return { marker, workspace, project, fingerprint, idempotencyKey: stableUuid(`beads-project:${options.company}:${options.sourceKey}`) };
+}
+
+function projectMarkerLines(project) {
+  return typeof project?.description === "string" ? project.description.split(/\r?\n/).filter((line) => /^<!-- paperclip-beads-project:v1:[a-f0-9]{64} -->$/.test(line)) : [];
+}
+
+async function listCompanyProjects(ctx, companyId) {
+  const path = `/api/companies/${encodeURIComponent(companyId)}/projects?includeArchived=true`;
+  const response = await apiFetch(ctx, path, { headers: { authorization: `Bearer ${ctx.apiKey}`, accept: "application/json" } });
+  const body = await responseJson(response, "GET", path, ctx.apiKey);
+  if (!Array.isArray(body)) throw new Error("Paperclip company project list is not a complete array; provisioning requires the installed atomic-project contract");
+  const projects = [];
+  for (const row of body) {
+    if (!row || typeof row.id !== "string" || row.companyId !== companyId || typeof row.name !== "string") {
+      throw new Error("Paperclip company project list contains an unverifiable project identity; refusing provisioning");
+    }
+    const completeDescription = (typeof row.description === "string" || row.description === null) && row.descriptionTruncated !== true;
+    if (completeDescription) projects.push(row);
+    else {
+      const full = await runRequest(ctx, "GET", `/api/projects/${encodeURIComponent(row.id)}`);
+      if (full?.id !== row.id || full.companyId !== companyId || typeof full.name !== "string" || !Object.hasOwn(full, "description") || (typeof full.description !== "string" && full.description !== null) || full.descriptionTruncated === true) {
+        throw new Error(`Could not verify full project ${row.id}; refusing an incomplete marker scan`);
+      }
+      projects.push(full);
+    }
+  }
+  return projects;
+}
+
+function projectProvisionConflict(report, field, expected, actual, reason) {
+  report.conflicts.push({ field, expected, actual, reason });
+}
+
+async function verifyProvisionedProject(ctx, projectId, settings, report, expectedWorkspaceId) {
+  const project = await runRequest(ctx, "GET", `/api/projects/${encodeURIComponent(projectId)}`);
+  const lines = projectMarkerLines(project);
+  if (project?.id !== projectId || project.companyId !== ctx.companyId || !Object.hasOwn(project, "description") || typeof project.description !== "string" || lines.length !== 1 || lines[0] !== settings.marker) {
+    projectProvisionConflict(report, "projectIdentity", { id: projectId, companyId: ctx.companyId, marker: settings.marker }, { id: project?.id, companyId: project?.companyId, markerLines: lines }, "project identity or marker could not be verified");
+    return null;
+  }
+  if (project.name !== settings.project.name) projectProvisionConflict(report, "project.name", settings.project.name, project.name, "marked project name changed; preserved manual settings");
+  if (project.visibility !== settings.project.visibility) projectProvisionConflict(report, "project.visibility", settings.project.visibility, project.visibility, "marked project visibility changed; preserved manual settings");
+  if (project.archivedAt != null) projectProvisionConflict(report, "project.archivedAt", null, project.archivedAt, "marked project is archived; refusing task import");
+  const workspaces = await runRequest(ctx, "GET", `/api/projects/${encodeURIComponent(projectId)}/workspaces`);
+  if (!Array.isArray(workspaces)) throw new Error("Paperclip workspace endpoint returned an unexpected shape; refusing issue import");
+  const expected = settings.workspace;
+  const exact = workspaces.length === 1 && UUID_RE.test(workspaces[0]?.id ?? "")
+    && workspaces[0]?.companyId === ctx.companyId && workspaces[0]?.projectId === projectId
+    && workspaces[0]?.isPrimary === true
+    && workspaces[0].name === expected.name && workspaces[0].sourceType === expected.sourceType
+    && workspaces[0].cwd === expected.cwd && workspaces[0].repoRef === expected.repoRef
+    && workspaces[0].defaultRef === expected.defaultRef
+    && workspaces[0].repoUrl == null && workspaces[0].remoteProvider == null && workspaces[0].remoteWorkspaceRef == null;
+  if (!exact) projectProvisionConflict(report, "project.workspaces", [expected], workspaces, "workspace count or settings changed; preserved manual settings");
+  if (expectedWorkspaceId && workspaces[0]?.id !== expectedWorkspaceId) projectProvisionConflict(report, "project.workspaceId", expectedWorkspaceId, workspaces[0]?.id, "primary workspace UUID changed since the provisioning journal was saved");
+  if (report.conflicts.length) return null;
+  return { project, workspace: workspaces[0] };
+}
+
+export async function runProvision(options, dependencies = {}) {
+  const rows = parseExport(options.snapshotText);
+  const placeholderProjectId = stableUuid(`beads-project-preview:${options.company}:${options.sourceKey}`);
+  for (const row of rows) createPayload(row, { ...options, project: placeholderProjectId }, {});
+  const apiOrigin = new URL(options.apiBase).origin;
+  const hash = snapshotHash(options.snapshotText);
+  const settings = projectProvisionSettings(options, dependencies.checkout ?? { cwd: options.repo, ref: options.workspaceRef });
+  let state = dependencies.state ? structuredClone(dependencies.state) : undefined;
+  if (state) {
+    if (state.apiOrigin !== apiOrigin || !state.identity?.userId) throw new Error("Resume refused: provisioning state API origin or Board identity is missing/changed");
+    if (state.sourceKey !== options.sourceKey || state.companyId !== options.company || state.snapshotHash !== hash) throw new Error("Resume refused: provisioning source, company, or snapshot changed");
+    if (!state.provisioning || state.provisioning.fingerprint !== settings.fingerprint || state.provisioning.idempotencyKey !== settings.idempotencyKey || state.provisioning.marker !== settings.marker) {
+      throw new Error("Resume refused: provisioning settings or stable project identity changed");
+    }
+  } else {
+    state = { version: 1, sourceKey: options.sourceKey, companyId: options.company, snapshotHash: hash, issues: {}, comments: {}, relations: {} };
+  }
+  const apiKey = dependencies.apiKey;
+  if (typeof apiKey !== "string" || !apiKey.trim()) throw new Error("PAPERCLIP_API_KEY is required");
+  const ctx = { apiBase: options.apiBase, apiOrigin, apiKey, fetchImpl: dependencies.fetchImpl ?? fetch, saveState: dependencies.saveState, companyId: options.company };
+  const identity = assertBoardCompanyAccess(await runRequest(ctx, "GET", "/api/cli-auth/me"), options.company, state);
+  const company = await runRequest(ctx, "GET", `/api/companies/${encodeURIComponent(options.company)}`);
+  if (company?.id !== options.company) throw new Error("Selected Paperclip company could not be verified by full UUID");
+  const listed = await listCompanyProjects(ctx, options.company);
+  const marked = listed.filter((project) => projectMarkerLines(project).includes(settings.marker));
+  const namesakes = listed.filter((project) => project.name.trim().toLocaleLowerCase() === settings.project.name.toLocaleLowerCase());
+  const report = {
+    mode: options.apply ? "apply" : "dry-run",
+    companyId: options.company,
+    companyName: company.name,
+    sourceKey: options.sourceKey,
+    snapshotHash: hash,
+    sourceCount: rows.length,
+    sourceRecords: rows.map((row) => ({ id: row.id, title: row.title, type: row.issue_type ?? row.type ?? null, status: row.status ?? "open", dependencies: Array.isArray(row.dependencies) ? row.dependencies.length : 0, comments: Array.isArray(row.comments) ? row.comments.length : 0 })),
+    desired: { project: { name: settings.project.name, visibility: settings.project.visibility }, workspace: settings.workspace },
+    projectId: null,
+    workspaceId: null,
+    action: "create-preview",
+    conflicts: [],
+    errors: [],
+  };
+  if (marked.length > 1 || marked.some((project) => projectMarkerLines(project).length !== 1)) {
+    projectProvisionConflict(report, "project.marker", settings.marker, marked.map((project) => ({ id: project.id, markerLines: projectMarkerLines(project) })), "multiple or ambiguous stable project markers found");
+    return { report, state, projectId: null };
+  }
+  if (marked.length === 0 && namesakes.length > 0) {
+    projectProvisionConflict(report, "project.name", settings.project.name, namesakes.map(({ id, name, visibility }) => ({ id, name, visibility })), "same-name project exists without this source marker; refusing adoption or creation");
+    return { report, state, projectId: null };
+  }
+  if (marked.length === 1 && namesakes.some((project) => project.id !== marked[0].id)) {
+    projectProvisionConflict(report, "project.name", settings.project.name, namesakes.map(({ id, name }) => ({ id, name })), "another same-name project exists beside the marked project");
+    return { report, state, projectId: null };
+  }
+  let confirmed;
+  if (marked.length === 1) {
+    const savedProjectId = state.projectId ?? state.provisioning?.projectId;
+    if (savedProjectId && savedProjectId !== marked[0].id) {
+      projectProvisionConflict(report, "projectId", savedProjectId, marked[0].id, "state UUID and stable marker identify different projects");
+      return { report, state, projectId: null };
+    }
+    confirmed = await verifyProvisionedProject(ctx, marked[0].id, settings, report, state.provisioning?.workspaceId);
+    if (!confirmed) return { report, state, projectId: null };
+    report.action = state.provisioning?.status === "intent" ? "recovered" : "adopted-by-marker";
+  }
+  const savedProjectId = state.projectId ?? state.provisioning?.projectId;
+  if (savedProjectId && !marked.some((project) => project.id === savedProjectId)) {
+    confirmed = await verifyProvisionedProject(ctx, savedProjectId, settings, report, state.provisioning?.workspaceId);
+    if (!confirmed) return { report, state, projectId: null };
+    report.action = "recovered-by-state-uuid";
+  }
+  if (!confirmed && !options.apply) return { report, state, projectId: null };
+  if (!confirmed) {
+    if (!dependencies.saveState) throw new Error("Project provisioning requires a durable state writer before POST");
+    state.apiOrigin = apiOrigin;
+    state.identity = { userId: identity.userId };
+  const recoveringIntent = ["intent", "created-response"].includes(state.provisioning?.status);
+    state.provisioning ??= { companyId: options.company, sourceKey: options.sourceKey, marker: settings.marker, idempotencyKey: settings.idempotencyKey, fingerprint: settings.fingerprint, status: "intent", intentAt: new Date().toISOString() };
+    await persist(ctx, state);
+    try {
+      const created = await runRequest(ctx, "POST", `/api/companies/${encodeURIComponent(options.company)}/projects`, {
+        ...settings.project,
+        idempotencyKey: settings.idempotencyKey,
+      }, recoveringIntent ? { "X-Paperclip-Receipt-Only": "true" } : {});
+      if (!created?.id || !UUID_RE.test(created.id)) throw new Error("Project create response did not include a full project UUID");
+      state.provisioning.projectId = created.id;
+      state.provisioning.status = "created-response";
+      await persist(ctx, state);
+      confirmed = await verifyProvisionedProject(ctx, created.id, settings, report, state.provisioning?.workspaceId);
+      if (!confirmed) return { report, state, projectId: null };
+      report.action = recoveringIntent ? "recovered-by-receipt" : "created";
+    } catch (error) {
+      report.errors.push({ field: "project.create", message: error.message });
+      return { report, state, projectId: null };
+    }
+  }
+  if (!state.provisioning) state.provisioning = { companyId: options.company, sourceKey: options.sourceKey, marker: settings.marker, idempotencyKey: settings.idempotencyKey, fingerprint: settings.fingerprint, status: "done", intentAt: null };
+  state.provisioning.status = "done";
+  state.provisioning.projectId = confirmed.project.id;
+  state.provisioning.workspaceId = confirmed.workspace.id;
+  state.identity ??= { userId: identity.userId };
+  state.apiOrigin = apiOrigin;
+  state.projectId = confirmed.project.id;
+  state.companyId = options.company;
+  state.snapshotHash = hash;
+  state.sourceKey = options.sourceKey;
+  state.issues ??= {};
+  state.comments ??= {};
+  state.relations ??= {};
+  if (options.apply) await persist(ctx, state);
+  report.projectId = confirmed.project.id;
+  report.workspaceId = confirmed.workspace.id;
+  if (!options.apply) report.action = "existing-marked-project";
+  return { report, state, projectId: confirmed.project.id };
 }
 
 function snapshotHash(text) { return createHash("sha256").update(text).digest("hex"); }
@@ -682,7 +984,7 @@ export async function runImport(options, dependencies = {}) {
   if (dependencies.state && dependencies.state.apiOrigin !== apiOrigin) throw new Error("Resume refused: progress state API origin is missing or changed");
   if (dependencies.state && !dependencies.state.identity?.userId) throw new Error("Resume refused: progress state has no saved Board user identity");
   const apiKey = dependencies.apiKey;
-  if (!apiKey) throw new Error("PAPERCLIP_API_KEY is required");
+  if (typeof apiKey !== "string" || !apiKey.trim()) throw new Error("PAPERCLIP_API_KEY is required");
   const ctx = {
     apiBase: options.apiBase,
     apiKey,
@@ -840,7 +1142,9 @@ async function main() {
   if (stateRelativeToRepo === "" || (!stateRelativeToRepo.startsWith(`..${sep}`) && stateRelativeToRepo !== "..")) {
     throw new Error("--state must be outside the Beads checkout so the source remains read-only");
   }
-  const apiKey = process.env.PAPERCLIP_API_KEY;
+  const checkout = options.createProject ? await verifyProvisionCheckout(options.repo, options.workspaceRef) : undefined;
+  const apiKey = resolveApiKey(options, { stdinText: options.apiKeyStdin ? readFileSync(0, "utf8") : undefined });
+  activeApiKeyForRedaction = apiKey;
   const unlock = options.apply ? await acquireLock(options.state) : async () => {};
   try {
     const state = await loadState(options.state);
@@ -862,15 +1166,31 @@ async function main() {
     } else {
       source = await readBeadsSnapshot(options.repo);
     }
-    const result = await runImport({ ...options, snapshotText: source.text, sourceKind: source.sourceKind }, {
+    const dependencies = {
       apiKey,
       state,
       saveState: options.apply ? (next) => saveStateAtomic(options.state, next) : undefined,
-    });
-    result.report.snapshotHash = snapshotHash(source.text);
-    if (snapshotPath) result.report.snapshotPath = snapshotPath;
-    process.stdout.write(`${JSON.stringify(result.report)}\n`);
-    if (result.report.conflicts.length || result.report.errors.length) process.exitCode = 2;
+    };
+    let report;
+    if (options.createProject) {
+      const provisioned = await runProvision({ ...options, snapshotText: source.text }, { ...dependencies, checkout });
+      report = provisioned.report;
+      if (provisioned.projectId) {
+        const imported = await runImport({ ...options, project: provisioned.projectId, snapshotText: source.text, sourceKind: source.sourceKind }, {
+          ...dependencies,
+          state: provisioned.state,
+        });
+        report = { ...report, import: imported.report };
+      }
+    } else {
+      const result = await runImport({ ...options, snapshotText: source.text, sourceKind: source.sourceKind }, dependencies);
+      report = result.report;
+    }
+    report.snapshotHash = snapshotHash(source.text);
+    if (snapshotPath) report.snapshotPath = snapshotPath;
+    process.stdout.write(`${safeJson(report, apiKey)}\n`);
+    const importReport = report.import;
+    if (report.conflicts.length || report.errors.length || importReport?.conflicts.length || importReport?.errors.length) process.exitCode = 2;
   } finally {
     await unlock();
   }
@@ -878,7 +1198,7 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch((error) => {
-    process.stderr.write(`${JSON.stringify({ error: error.message })}\n`);
+    process.stderr.write(`${safeJson({ error: error.message }, activeApiKeyForRedaction)}\n`);
     process.exitCode = 1;
   });
 }

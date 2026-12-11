@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { helpText, parseArgs, parseExport, readBeadsSnapshot, runImport } from "./import-beads.mjs";
+import { helpText, parseArgs, parseExport, readBeadsSnapshot, resolveApiKey, runImport, runProvision, safeJson, verifyProvisionCheckout } from "./import-beads.mjs";
 
 const projectId = "11111111-1111-4111-8111-111111111111";
 const companyId = "22222222-2222-4222-8222-222222222222";
@@ -32,23 +33,61 @@ function issue(id, values = {}) {
   };
 }
 
-function fakeApi({ existing = [], loseFirstCreateResponse = false, dependencyFailure = null, identity, truncateDescriptions = false, omitListDescription = false, detailTransform } = {}) {
-  const seen = { requests: [], issues: [...existing], comments: [], dependencies: [] };
+function fakeApi({ existing = [], existingProjects = [], loseFirstCreateResponse = false, loseFirstProjectResponse = false, failFirstProjectBeforeCreate = false, hideCreatedProjectFromList = false, dependencyFailure = null, identity, apiKey = "test-key", errorResponse, truncateDescriptions = false, omitListDescription = false, detailTransform } = {}) {
+  const seen = { requests: [], issues: [...existing], projects: [...existingProjects], comments: [], dependencies: [], workspaces: new Map() };
   let created = 0;
   let lost = false;
   let dependencyFailed = false;
+  let projectCreated = 0;
+  let projectLost = false;
+  let projectFailedBeforeCreate = false;
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(input);
     const method = init.method ?? "GET";
     const body = init.body ? JSON.parse(init.body) : undefined;
-    seen.requests.push({ method, path: url.pathname, query: url.search, body });
-    assert.equal(new Headers(init.headers).get("authorization"), "Bearer test-key");
-    const response = (status, data, headers = {}) => new Response(JSON.stringify(data), {
+    seen.requests.push({ method, path: url.pathname, query: url.search, body, headers: new Headers(init.headers) });
+    assert.equal(init.redirect, "manual", "authenticated API calls must never follow redirects");
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${apiKey}`);
+    const response = (status, data, headers = {}) => new Response(status === 204 ? null : JSON.stringify(data), {
       status,
       headers: { "content-type": "application/json", ...headers },
     });
+    if (errorResponse?.path === url.pathname) return response(errorResponse.status, errorResponse.body);
     if (url.pathname === "/api/cli-auth/me") return response(200, identity ?? { userId: "user-1", companyIds: [companyId], memberships: [] });
-    if (url.pathname === `/api/projects/${projectId}`) return response(200, { id: projectId, companyId, name: "Pilot" });
+    if (url.pathname === `/api/companies/${companyId}`) return response(200, { id: companyId, name: "Axon" });
+    if (url.pathname === `/api/companies/${companyId}/projects` && method === "GET") return response(200, hideCreatedProjectFromList ? seen.projects.filter((project) => existingProjects.includes(project)) : seen.projects);
+    if (url.pathname === `/api/companies/${companyId}/projects` && method === "POST") {
+      projectCreated += 1;
+      const prior = seen.projects.find((project) => project.idempotencyKey === body.idempotencyKey);
+      const receiptOnly = new Headers(init.headers).get("x-paperclip-receipt-only") === "true";
+      if (receiptOnly) return prior ? response(200, prior) : response(204, null);
+      if (failFirstProjectBeforeCreate && !projectFailedBeforeCreate) {
+        projectFailedBeforeCreate = true;
+        throw new Error("simulated failure before project create was accepted");
+      }
+      if (prior) return response(200, prior);
+      const createdProject = {
+        id: `bbbbbbbb-bbbb-4bbb-8bbb-${String(projectCreated).padStart(12, "0")}`,
+        companyId,
+        name: body.name,
+        description: body.description,
+        visibility: body.visibility,
+        idempotencyKey: body.idempotencyKey,
+      };
+      const createdWorkspace = { ...body.workspace, id: `cccccccc-cccc-4ccc-8ccc-${String(projectCreated).padStart(12, "0")}`, projectId: createdProject.id, companyId };
+      seen.projects.push(createdProject);
+      seen.workspaces.set(createdProject.id, [createdWorkspace]);
+      if (loseFirstProjectResponse && !projectLost) { projectLost = true; throw new Error("simulated lost project create response"); }
+      return response(201, createdProject);
+    }
+    const targetProjectMatch = /^\/api\/projects\/([^/]+)(?:\/(workspaces))?$/.exec(url.pathname);
+    if (targetProjectMatch && method === "GET") {
+      const targetProject = seen.projects.find((project) => project.id === targetProjectMatch[1]);
+      if (targetProjectMatch[2] === "workspaces") return response(targetProject ? 200 : 404, targetProject ? (seen.workspaces.get(targetProject.id) ?? []) : { error: "missing" });
+      if (targetProject) return response(200, targetProject);
+      if (targetProjectMatch[1] === projectId) return response(200, { id: projectId, companyId, name: "Pilot", visibility: "open" });
+      return response(404, { error: "missing" });
+    }
     if (url.pathname === `/api/companies/${companyId}/labels`) return response(200, [{ id: "33333333-3333-4333-8333-333333333333", name: "keep-me" }]);
     if (url.pathname === `/api/companies/${companyId}/issues` && method === "GET") {
       const projectFilter = url.searchParams.get("projectId");
@@ -130,11 +169,204 @@ function marker(id, sourceKey = "practika-life", target = projectId) {
   return `<!-- paperclip-beads-import:v1:${digest} -->`;
 }
 
+function provisionOptions(values = {}) {
+  return {
+    repo: "/repo/alf",
+    apiBase: baseOptions.apiBase,
+    sourceKey: "alf",
+    state: "/tmp/alf-provision-state.json",
+    createProject: "ALF",
+    company: companyId,
+    workspaceRef: "develop",
+    visibility: "private",
+    snapshotText: `${JSON.stringify(issue("bd-alf-1", { status: "closed", issue_type: "gate" }))}\n`,
+    ...values,
+  };
+}
+
+const alfCheckout = { cwd: "/repo/alf", ref: "develop" };
+
 test("help and apply flags document the snapshot behavior", () => {
   const help = helpText();
   assert.match(help, /--snapshot PATH/);
   assert.match(help, /stores a verified immutable snapshot beside --state and reuses it on retries/i);
   assert.doesNotThrow(() => parseArgs(["--repo", baseOptions.repo, "--project", projectId, "--api-base", "http://x", "--source-key", "s", "--state", "/tmp/state", "--apply"]));
+});
+
+test("provision mode requires explicit company and workspace ref and defaults private", () => {
+  const args = ["--repo", baseOptions.repo, "--api-base", baseOptions.apiBase, "--source-key", "alf", "--state", baseOptions.state, "--create-project", "ALF", "--company", companyId, "--workspace-ref", "develop", "--api-key-stdin"];
+  assert.deepEqual(parseArgs(args), {
+    repo: baseOptions.repo,
+    project: undefined,
+    apiBase: baseOptions.apiBase,
+    sourceKey: "alf",
+    state: baseOptions.state,
+    snapshot: undefined,
+    apply: false,
+    createProject: "ALF",
+    company: companyId,
+    workspaceRef: "develop",
+    visibility: "private",
+    apiKeyStdin: true,
+  });
+  assert.throws(() => parseArgs([...args, "--project", projectId]), /mutually exclusive/i);
+  assert.throws(() => parseArgs(args.map((value) => value === baseOptions.apiBase ? "https://user:secret@paperclip.test" : value)), /credentials.*api-base/i);
+});
+
+test("Board key stdin is opt-in, preferred only when requested, and never falls back empty", () => {
+  assert.equal(resolveApiKey({ apiKeyStdin: false }, { env: { PAPERCLIP_API_KEY: "env-key" } }), "env-key");
+  assert.equal(resolveApiKey({ apiKeyStdin: true }, { env: { PAPERCLIP_API_KEY: "env-key" }, stdinText: "pipe-key\n" }), "pipe-key");
+  assert.throws(() => resolveApiKey({ apiKeyStdin: true }, { env: { PAPERCLIP_API_KEY: "env-key" }, stdinText: "\n" }), /stdin.*empty/i);
+});
+
+test("serialized diagnostics redact secrets from arbitrary API payloads", () => {
+  const key = "board-canary-secret";
+  const output = safeJson({ errors: [{ message: `HTTP 403 Authorization: Bearer ${key}` }] }, key);
+  assert.equal(output.includes(key), false);
+  assert.match(output, /\[REDACTED\]/);
+  assert.deepEqual(JSON.parse(safeJson({ metadata: { [key]: "echo" } }, key)), {
+    metadata: { "[REDACTED]": "echo" },
+  });
+});
+
+test("API error bodies cannot echo the Board key into importer reports", async () => {
+  const key = "board-canary-secret";
+  const api = fakeApi({
+    apiKey: key,
+    errorResponse: { path: `/api/companies/${companyId}/labels`, status: 403, body: { error: `Authorization: Bearer ${key}` } },
+  });
+  const result = await runImport({ ...baseOptions, snapshotText: `${JSON.stringify(issue("bd-redact"))}\n` }, { fetchImpl: api.fetchImpl, apiKey: key });
+  const serialized = safeJson(result.report, key);
+  assert.equal(serialized.includes(key), false);
+  assert.match(serialized, /\[REDACTED\]/);
+});
+
+test("provision workspace requires the selected local checkout and currently checked out branch", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "beads-provision-git-"));
+  const git = (args) => {
+    const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  try {
+    git(["init", "--quiet", "-b", "develop"]);
+    git(["-c", "user.name=Import Test", "-c", "user.email=import@example.test", "commit", "--allow-empty", "-m", "fixture"]);
+    const checked = await verifyProvisionCheckout(repo, "develop");
+    assert.equal(checked.ref, "develop");
+    await assert.rejects(verifyProvisionCheckout(repo, "main"), /requested --workspace-ref main/i);
+    git(["checkout", "--quiet", "--detach"]);
+    await assert.rejects(verifyProvisionCheckout(repo, "develop"), /detached/i);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("provision preview reads company and project list without mutations", async () => {
+  const api = fakeApi();
+  const result = await runProvision(provisionOptions(), { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout });
+  assert.equal(result.projectId, null);
+  assert.equal(result.report.action, "create-preview");
+  assert.equal(result.report.sourceCount, 1);
+  assert.equal(result.report.sourceRecords[0].type, "gate");
+  assert.deepEqual(new Set(api.seen.requests.map((request) => request.method)), new Set(["GET"]));
+  assert.ok(api.seen.requests.some((request) => request.path === `/api/companies/${companyId}/projects` && request.query.includes("includeArchived=true")));
+});
+
+test("invalid source task marker is rejected before any provisioning API request", async () => {
+  const api = fakeApi();
+  const oversized = issue("x".repeat(300));
+  await assert.rejects(runProvision(provisionOptions({ snapshotText: `${JSON.stringify(oversized)}\n` }), {
+    fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout,
+  }), /source marker is too long/i);
+  assert.equal(api.seen.requests.length, 0);
+});
+
+test("provision creates one private marked project with one primary workspace and journals identity", async () => {
+  const api = fakeApi();
+  let persisted;
+  const result = await runProvision(provisionOptions({ apply: true }), {
+    fetchImpl: api.fetchImpl,
+    apiKey: "test-key",
+    checkout: alfCheckout,
+    saveState: async (state) => { persisted = structuredClone(state); },
+  });
+  assert.equal(result.report.action, "created");
+  assert.equal(result.report.conflicts.length, 0);
+  assert.equal(api.seen.projects.length, 1);
+  assert.equal(result.state.projectId, result.projectId);
+  assert.equal(result.state.identity.userId, "user-1");
+  assert.equal(result.state.provisioning.status, "done");
+  assert.equal(persisted.provisioning.status, "done");
+  assert.equal(api.seen.workspaces.get(result.projectId).length, 1);
+  assert.deepEqual(api.seen.workspaces.get(result.projectId)[0], {
+    name: "Primary", sourceType: "local_path", cwd: "/repo/alf", repoRef: "develop", defaultRef: "develop", isPrimary: true,
+    id: api.seen.workspaces.get(result.projectId)[0].id, projectId: result.projectId, companyId,
+  });
+  assert.equal(api.seen.projects[0].visibility, "private");
+  assert.ok(api.seen.requests.some((request) => request.method === "POST" && request.path === `/api/companies/${companyId}/projects` && request.body.workspace.isPrimary));
+});
+
+test("lost project create response resumes by stable marker without a duplicate POST", async () => {
+  const api = fakeApi({ loseFirstProjectResponse: true });
+  const options = provisionOptions({ apply: true });
+  const saveState = async () => {};
+  const first = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, saveState });
+  assert.equal(first.report.errors.length, 1);
+  assert.equal(first.state.provisioning.status, "intent");
+  assert.equal(api.seen.projects.length, 1);
+  const second = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, state: first.state, saveState });
+  assert.equal(second.report.errors.length, 0);
+  assert.equal(second.report.action, "recovered");
+  assert.equal(second.projectId, api.seen.projects[0].id);
+  assert.equal(api.seen.projects.length, 1);
+  assert.equal(api.seen.requests.filter((request) => request.method === "POST").length, 1);
+});
+
+test("lost project response hidden from lists resumes through receipt-only POST", async () => {
+  const api = fakeApi({ loseFirstProjectResponse: true, hideCreatedProjectFromList: true });
+  const options = provisionOptions({ apply: true });
+  const saveState = async () => {};
+  const first = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, saveState });
+  assert.equal(first.report.errors.length, 1);
+  assert.equal(first.state.provisioning.status, "intent");
+  assert.equal(api.seen.projects.length, 1);
+  const second = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, state: first.state, saveState });
+  assert.equal(second.report.errors.length, 0);
+  assert.equal(second.report.action, "recovered-by-receipt");
+  assert.equal(second.projectId, api.seen.projects[0].id);
+  assert.equal(api.seen.projects.length, 1);
+  const posts = api.seen.requests.filter((request) => request.method === "POST");
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].headers.get("x-paperclip-receipt-only"), null);
+  assert.equal(posts[1].headers.get("x-paperclip-receipt-only"), "true");
+});
+
+test("provision intent with no accepted create receipt fails closed without a normal retry", async () => {
+  const api = fakeApi({ failFirstProjectBeforeCreate: true });
+  const options = provisionOptions({ apply: true });
+  const saveState = async () => {};
+  const first = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, saveState });
+  assert.equal(first.state.provisioning.status, "intent");
+  const second = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, state: first.state, saveState });
+  assert.equal(second.report.errors.length, 1);
+  assert.match(second.report.errors[0].message, /full project UUID/i);
+  assert.equal(api.seen.projects.length, 0);
+  const posts = api.seen.requests.filter((request) => request.method === "POST");
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].headers.get("x-paperclip-receipt-only"), null);
+  assert.equal(posts[1].headers.get("x-paperclip-receipt-only"), "true");
+});
+
+test("provision resume rejects changed config and reports manual project settings drift", async () => {
+  const api = fakeApi();
+  const options = provisionOptions({ apply: true });
+  const first = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, saveState: async () => {} });
+  await assert.rejects(runProvision(provisionOptions({ apply: true, workspaceRef: "main" }), {
+    fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: { cwd: "/repo/alf", ref: "main" }, state: first.state, saveState: async () => {},
+  }), /settings or stable project identity changed/);
+  api.seen.workspaces.get(first.projectId)[0].repoRef = "manual-branch";
+  const repeated = await runProvision(options, { fetchImpl: api.fetchImpl, apiKey: "test-key", checkout: alfCheckout, state: first.state, saveState: async () => {} });
+  assert.ok(repeated.report.conflicts.some((conflict) => conflict.field === "project.workspaces"));
+  assert.equal(api.seen.requests.filter((request) => request.method === "POST").length, 1);
 });
 
 test("malformed JSONL and duplicate Beads IDs fail before any Paperclip request", async () => {
@@ -165,6 +397,45 @@ test("redirected bd database fails closed before export or list", async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(redirected, { recursive: true, force: true });
+  }
+});
+
+test("Beads export/list completeness always includes closed gate records", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "beads-import-gates-"));
+  try {
+    await mkdir(join(repo, ".beads", "embeddeddolt"), { recursive: true });
+    const rows = Array.from({ length: 10 }, (_, index) => issue(`bd-gate-${index}`, {
+      status: "closed",
+      issue_type: index < 2 ? "gate" : "task",
+    }));
+    const calls = [];
+    const fakeBd = (_repo, args) => {
+      calls.push(args);
+      if (args[0] === "where") return JSON.stringify({ path: join(repo, ".beads"), database_path: join(repo, ".beads", "embeddeddolt") });
+      if (args[0] === "export") return `${rows.map(JSON.stringify).join("\n")}\n`;
+      if (args[0] === "list") {
+        const visible = args.includes("--include-gates") ? rows : rows.slice(2);
+        return JSON.stringify(visible.map(({ id }) => ({ id })));
+      }
+      throw new Error(`unexpected bd ${args[0]}`);
+    };
+    const snapshot = await readBeadsSnapshot(repo, fakeBd);
+    assert.equal(snapshot.rows.length, 10);
+    assert.equal(snapshot.rows.filter((row) => row.issue_type === "gate").length, 2);
+    assert.ok(calls.some((args) => args[0] === "list" && args.includes("--include-gates")));
+    const ordinaryCalls = [];
+    const ordinaryRows = rows.slice(2, 4);
+    const ordinaryBd = (_repo, args) => {
+      ordinaryCalls.push(args);
+      if (args[0] === "where") return JSON.stringify({ path: join(repo, ".beads"), database_path: join(repo, ".beads", "embeddeddolt") });
+      if (args[0] === "export") return `${ordinaryRows.map(JSON.stringify).join("\n")}\n`;
+      if (args[0] === "list") return JSON.stringify(ordinaryRows.map(({ id }) => ({ id })));
+      throw new Error(`unexpected bd ${args[0]}`);
+    };
+    await readBeadsSnapshot(repo, ordinaryBd);
+    assert.ok(ordinaryCalls.some((args) => args.includes("--include-gates")));
+  } finally {
+    await rm(repo, { recursive: true, force: true });
   }
 });
 
