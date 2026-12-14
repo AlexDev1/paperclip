@@ -5,12 +5,14 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, communicationDeliveryOutbox as outbox, issues } from "@paperclipai/db";
+import { activityLog, agents, communicationDeliveryOutbox as outbox, heartbeatRuns, issues } from "@paperclipai/db";
 import { communicationReportV1Schema, defaultCommunicationPolicy } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
-import { communicationReportWorker, createCommunication, createCommunicationReports, reportSubject } from "../modules/communication/index.js";
+import { communicationChatPublication, communicationReportWorker, createCommunication, createCommunicationReports, reportSubject } from "../modules/communication/index.js";
 import { communicationRetryAt, renderStoredCommunicationReport, reportContentHash } from "../modules/communication/application/reports.js";
 import { reportForAudience, reportMarkdown } from "../modules/communication/domain/renderer.js";
+import { projectSafeChatPublicationText } from "../services/chat-publication-projection.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { assetRoutes } from "../routes/assets.js";
@@ -60,6 +62,19 @@ describe("communication report rendering", () => {
     expect(() => renderStoredCommunicationReport(safe, "final", "invalid")).toThrow("hash mismatch");
     expect(reportMarkdown(safe, "final")).toContain("~~~~~ts");
     expect(reportMarkdown(safe, "final")).toContain("Разница выросла");
+  });
+
+  it("includes offline CSP and a complete printable copy of long, collapsible sections", () => {
+    const text = "Содержимое ".repeat(250);
+    const report = communicationReportV1Schema.parse({ ...payload, chunks: [{
+      heading: "Длинный раздел", blocks: [{ type: "paragraph", blockId: "long", text }],
+    }] });
+    const html = renderStoredCommunicationReport(report, "final", reportContentHash(report));
+    expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">`);
+    expect(html).not.toContain("frame-ancestors");
+    expect(html).toMatch(/<details open>[\s\S]*?<\/details>\s*<div class="print-section">/u);
+    expect(html.split(text)).toHaveLength(3);
+    expect(html).toContain("@media print{body{max-width:none;padding:0}nav,details{display:none}.print-section{display:block}");
   });
 
   it("honors Retry-After and stops after the third retry", () => {
@@ -243,5 +258,89 @@ describeEmbeddedPostgres("communication report delivery and access", () => {
     await f.client.get(chat.body.statusUrl).expect(200);
     await f.client.get(chat.body.statusUrl.replace("/conversations/", "/issues/")).expect(404);
     await api({ ...f.actor, userId: "other-same-company", isInstanceAdmin: true }).get(chat.body.statusUrl).expect(404);
+  });
+
+  it("selects the external format, queues one report per run, and honors the text exception", async () => {
+    const f = await fixture();
+    const [agent] = await ctx.db.insert(agents).values({
+      companyId: f.companyId, name: "Publisher", role: "engineer", adapterType: "codex_local",
+    }).returning();
+    const [run] = await ctx.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: agent.id, issueId: f.issue.id, status: "succeeded",
+      contextSnapshot: { paperclipWake: { checkedOutByHarness: true } },
+    }).returning();
+    const project = communicationChatPublication(ctx.db);
+    const actor = { id: agent.id, runId: run.id };
+    const draft = "Проверки завершены.\n\nРиск: нет допуска к релизу.\n\n" +
+      "[внутренний отчёт](/api/reports/private) https://host.example/p?token=secret\n\n" + "Подробности. ".repeat(360);
+    expect(await project(f.issue, actor, { responseId: "reply", text: draft }, projectSafeChatPublicationText)).toBe(draft);
+    await createCommunication(ctx.db).savePolicy({
+      companyId: f.companyId, scope: { type: "company", id: f.companyId }, baseRevision: 0,
+      policy: { ...defaultCommunicationPolicy, mode: "enforce" }, dictionary: [], actor: { type: "user", id: f.userId },
+    });
+    expect(await project(f.issue, actor, { responseId: "short", text: "Короткий итог." }, projectSafeChatPublicationText)).toBe("Короткий итог.");
+    const summary = await project(f.issue, actor, { responseId: "reply", text: draft }, projectSafeChatPublicationText);
+    expect(summary).toContain("Проверки завершены. Риск: нет допуска к релизу.");
+    expect(summary).toContain("для просмотра HTML-отчёта нужны права на задачу в Paperclip");
+    expect(summary).not.toMatch(/https:|\/api\/|secret|Подробности/u);
+    expect(Array.from(summary).length).toBeLessThanOrEqual(700);
+    expect(await project(f.issue, actor, { responseId: "reply", text: draft }, projectSafeChatPublicationText)).toBe(summary);
+    const reports = createCommunicationReports(ctx.db);
+    const [report] = await reports.list(reportSubject(f.issue));
+    expect(await reports.list(reportSubject(f.issue))).toHaveLength(1);
+    expect(report.logicalResponseId).toBe("chat-response-reply");
+    expect((await reports.get(reportSubject(f.issue), report.id))?.fallbackMarkdown).toContain("Подробности.");
+    expect(await ctx.db.select().from(outbox).where(eq(outbox.reportId, report.id))).toHaveLength(1);
+    const textOnly = { ...f.issue, communicationPreferences: { format: "text" as const, reason: "Запрос владельца", askVisual: false, askHtml: false } };
+    const external = await project(textOnly, actor, { responseId: "reply", text: draft }, projectSafeChatPublicationText);
+    expect(external).toContain("Подробности.");
+    expect(external).not.toMatch(/https:|\/api\/|secret/u);
+    const [unchanged] = await ctx.db.select().from(issues).where(eq(issues.id, f.issue.id));
+    expect(unchanged.checkoutRunId).toBe(f.issue.checkoutRunId);
+  });
+
+  it("binds native report operations to the active run without an API key", async () => {
+    const f = await fixture();
+    await enable(f.companyId, f.userId);
+    const [agent] = await ctx.db.insert(agents).values({
+      companyId: f.companyId, name: "Runner", role: "engineer", adapterType: "codex_local",
+    }).returning();
+    const [run] = await ctx.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: agent.id, nativeIssueId: f.issue.id, runtimeMode: "native", status: "running",
+      contextSnapshot: { issueId: f.issue.id },
+    }).returning();
+    await ctx.db.update(issues).set({
+      assigneeAgentId: agent.id, executionRunId: run.id, checkoutRunId: run.id, status: "in_progress",
+    }).where(eq(issues.id, f.issue.id));
+    const binding = { companyId: f.companyId, agentId: agent.id, issueId: f.issue.id, runId: run.id,
+      apiUrl: "http://unused.invalid", apiToolsEnabled: false };
+    const authority = new PaperclipRunnerToolAuthority(ctx.db, binding);
+    const call = (tool: string, args: unknown, bound = authority) => bound.execute({ tool, callId: tool, arguments: args });
+    expect(await call("communication_read", {})).toMatchObject({ policy: { mode: "observe" } });
+    expect(authority.definitions().map((tool) => tool.name)).toEqual(expect.arrayContaining([
+      "communication_read", "communication_submit_plan", "communication_submit_report", "communication_report_status",
+    ]));
+    const plan = await call("communication_submit_plan", {
+      idempotencyKey: "native-plan", baseContractRevision: 0, basePlanRevisionId: null,
+      contract: { version: 1, objective: "Verify the task", constraints: [], terms: [], rollback: "No change",
+        steps: [{ id: "S1", owner: "Agent", action: "VERIFY", target: "Task", dependsOn: [],
+          expected: "Checks pass", onFailure: "STOP" }],
+        criteria: [{ id: "C1", step: "S1", check: "Run tests", proof: "Test results" }],
+      },
+      facts: { multiComponent: false, dependency: false, uncertainty: false, verification: false, transition: false,
+        risk: "normal", floor: "simple", comparison: "none", chars: 100, sections: 1, askVisual: false, askHtml: false },
+    });
+    expect(plan).toMatchObject({ state: "published", revision: 1, planRevisionId: expect.any(String) });
+    expect(await call("communication_read", {})).toMatchObject({ contract: { revision: 1, handoffInteractionId: null } });
+    const input = { ...submission, idempotencyKey: "native-report" };
+    const result = await call("communication_submit_report", input) as { reportId: string };
+    expect(result).toMatchObject({ state: "queued" });
+    expect(await call("communication_submit_report", input)).toMatchObject(result);
+    expect(await authority.recover({ tool: "communication_submit_report", callId: "communication_submit_report", arguments: input }))
+      .toMatchObject({ result });
+    expect(await call("communication_report_status", { reportId: result.reportId })).toMatchObject({ state: "queued" });
+    const wrong = await fixture();
+    const foreign = new PaperclipRunnerToolAuthority(ctx.db, { ...binding, issueId: wrong.issue.id });
+    await expect(call("communication_read", {}, foreign)).rejects.toThrow();
   });
 });

@@ -1,8 +1,7 @@
 import { pipeline } from "node:stream/promises";
 import { submitCommunicationReportSchema } from "@paperclipai/shared";
-import { communicationFactsSchema, workContractV1Schema } from "@paperclipai/shared";
-import { applyCommunicationTaskPreferences, communicationTaskPreferencesSchema } from "@paperclipai/shared";
-import { CommunicationFailure, createCommunication, createCommunicationReports, reportAssetNamespace, reportStatus, reportSubject, hasCommunicationExecutionAuthority, issueCommunicationDecision, issueSourceRevision } from "../modules/communication/index.js";
+import { communicationTaskPreferencesSchema } from "@paperclipai/shared";
+import { CommunicationFailure, createCommunication, createCommunicationReports, communicationOperations, communicationPlanSubmissionSchema, reportAssetNamespace, reportSubject, hasCommunicationExecutionAuthority } from "../modules/communication/index.js";
 import { communicationError, communicationRevisionHeader, parseReportBody } from "./communication.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -9804,6 +9803,7 @@ export function issueRoutes(
   });
 
   const communicationReports = createCommunicationReports(db);
+  const communicationOps = communicationOperations(db);
   async function getCommunicationSubject(req: Request, res: Response, subject: "issue" | "conversation") {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Communication subject is unavailable",
       { code: "subject_not_found", message: "Communication subject is unavailable" });
@@ -9821,27 +9821,10 @@ export function issueRoutes(
     try {
       const issue = await getCommunicationSubject(req, res, subject);
       if (!issue) return;
-      const communication = createCommunication(db);
       const agentId = req.actor.type === "agent" ? req.actor.agentId : issue.assigneeAgentId;
       const agent = agentId ? await agentsSvc.getById(agentId) : null;
-      const effective = await communication.resolvePolicy(issue.companyId, {
-        projectId: issue.projectId, role: agent?.companyId === issue.companyId ? agent.role : null,
-      });
-      const contract = subject === "issue" ? await communication.readContract(issue.companyId, issue.id) : null;
-      const plan = subject === "issue" ? await documentsSvc.getIssueDocumentByKey(issue.id, "plan") : null;
-      const current = contract?.sourceRevision === issueSourceRevision(issue) &&
-        contract.policyRevision === effective.revision && contract.planRevisionId === plan?.latestRevisionId ? contract : null;
       res.setHeader("Cache-Control", "no-store");
-      res.json({
-        subject, ...effective,
-        preferences: issue.communicationPreferences ?? null,
-        decision: applyCommunicationTaskPreferences(
-          current?.decision ?? issueCommunicationDecision(issue.priority, effective.policy), issue.communicationPreferences,
-        ),
-        plan: plan ? { documentId: plan.id, revisionId: plan.latestRevisionId } : null,
-        contract: current ? { revision: current.revision, body: current.body, planRevisionId: current.planRevisionId, handoffInteractionId: current.handoffInteractionId } : null,
-        reports: await communicationReports.list(reportSubject(issue)),
-      });
+      res.json(await communicationOps.read(issue, agent?.companyId === issue.companyId ? agent.role : null));
     } catch (error) {
       communicationError(res, error);
     }
@@ -9872,27 +9855,12 @@ export function issueRoutes(
           throw new CommunicationFailure("invalid_contract", "A valid Idempotency-Key is required");
         }
         const assignee = issue.assigneeAgentId ? await agentsSvc.getById(issue.assigneeAgentId) : null;
-        const effective = await createCommunication(db).resolvePolicy(issue.companyId, {
-          projectId: issue.projectId, role: assignee?.companyId === issue.companyId ? assignee.role : null,
-        });
-        if (effective.policy.mode === "off") throw new CommunicationFailure("policy_denied", "Communication reports are disabled");
         const input = submitCommunicationReportSchema.parse(req.body);
-        const contract = subjectKind === "issue" && input.contractRevision !== null
-          ? await createCommunication(db).readContract(issue.companyId, issue.id) : null;
-        const requirements = contract?.revision === input.contractRevision && effective.policy.mode === "enforce" ? contract.decision : null;
-        const preferences = issue.communicationPreferences;
-        if (preferences?.format !== "text") {
-          const blocks = input.payload.chunks.flatMap((chunk) => chunk.blocks);
-          if (((preferences?.askVisual || requirements?.visual) && !blocks.some((block) => block.type === "graph")) ||
-            (requirements?.chart && !blocks.some((block) => block.type === "series"))) {
-            throw new CommunicationFailure("missing_visual", "The report is missing a required diagram or chart");
-          }
-        }
-        const { id: reportId, revision, state } = await communicationReports.submit(reportSubject(issue),
-          { type: actor.actorType, id: actor.actorId, runId: actor.actorType === "agent" ? actor.runId : null }, key, input);
-        const statusUrl = reportUrl(issue.id, reportId);
+        const result = await communicationOps.submitReport(issue, assignee?.companyId === issue.companyId ? assignee.role : null,
+          { type: actor.actorType, id: actor.actorId, runId: actor.actorType === "agent" ? actor.runId : null },
+          { ...input, idempotencyKey: key });
         res.setHeader("Cache-Control", "private, no-store");
-        res.location(statusUrl).status(202).json({ reportId, revision, state, statusUrl });
+        res.location(result.statusUrl).status(202).json(result);
       } catch (error) {
         communicationError(res, error);
       }
@@ -9904,14 +9872,8 @@ export function issueRoutes(
         if (!issue) return;
         const reportId = req.params.reportId as string;
         if (!isUuidLike(reportId)) throw unavailable();
-        const report = await communicationReports.get(reportSubject(issue), reportId);
-        if (!report) throw unavailable();
-        const status = reportStatus(report, report.state === "failed" || report.state === "superseded" || (report.state === "published" && !report.htmlAssetId));
-        const url = reportUrl(issue.id, report.id);
         res.setHeader("Cache-Control", "private, no-store");
-        res.json({ reportId: report.id, ...status, statusUrl: url,
-          previewUrl: status.htmlAvailable ? `${url}/preview` : null,
-          downloadUrl: status.htmlAvailable ? `${url}/download` : null });
+        res.json(await communicationOps.status(issue, reportId));
       } catch (error) {
         communicationError(res, error);
       }
@@ -9978,12 +9940,6 @@ export function issueRoutes(
     }
   });
 
-  const communicationContractWriteSchema = z.strictObject({
-    baseContractRevision: z.number().int().nonnegative(),
-    basePlanRevisionId: z.string().guid().nullable(),
-    contract: workContractV1Schema,
-    facts: communicationFactsSchema,
-  });
   router.put("/issues/:id/communication/contract", async (req, res) => {
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Communication subject is unavailable",
       { code: "subject_not_found", message: "Communication subject is unavailable" });
@@ -9997,27 +9953,18 @@ export function issueRoutes(
       }
       if (actor.actorType === "user") assertBoard(req);
       const baseRevision = communicationRevisionHeader(req.get("If-Match"));
-      const { baseContractRevision, basePlanRevisionId, contract, facts } = communicationContractWriteSchema.parse(req.body);
-      if (baseContractRevision !== baseRevision) throw new CommunicationFailure("revision_conflict", "Contract revision and If-Match differ");
+      const input = communicationPlanSubmissionSchema.parse(req.body);
+      if (input.baseContractRevision !== baseRevision) throw new CommunicationFailure("revision_conflict", "Contract revision and If-Match differ");
       const idempotencyKey = req.get("Idempotency-Key");
       if (!idempotencyKey || !/^[A-Za-z0-9_.:-]{1,128}$/.test(idempotencyKey)) {
         throw new CommunicationFailure("invalid_contract", "A valid Idempotency-Key is required");
       }
-      const communication = createCommunication(db);
       const assignee = issue.assigneeAgentId ? await agentsSvc.getById(issue.assigneeAgentId) : null;
-      const effective = await communication.resolvePolicy(issue.companyId, {
-        projectId: issue.projectId, role: assignee?.companyId === issue.companyId ? assignee.role : null,
-      });
-      if (effective.policy.mode === "off") throw new CommunicationFailure("policy_denied", "Communication is disabled");
-      const result = await communication.saveContract({
-        companyId: issue.companyId, issueId: issue.id, sourceRevision: issueSourceRevision(issue),
-        policyRevision: effective.revision, baseRevision, planRevisionId: basePlanRevisionId, publishPlan: true,
-        handoffInteractionId: null, authorRunId: actor.actorType === "agent" ? actor.runId : null,
-        actor: { type: actor.actorType, id: actor.actorId }, idempotencyKey, body: contract, facts,
-        policy: effective.policy, priority: issue.priority, effectivePolicyRevision: effective.policyRevision,
-      });
+      const result = await communicationOps.submitPlan(issue, assignee?.companyId === issue.companyId ? assignee.role : null,
+        { type: actor.actorType, id: actor.actorId, runId: actor.actorType === "agent" ? actor.runId : null },
+        { ...input, idempotencyKey });
       res.setHeader("ETag", `"${result.revision}"`);
-      res.json({ revision: result.revision, planRevisionId: result.planRevisionId, decision: applyCommunicationTaskPreferences(result.decision, issue.communicationPreferences), state: "published" });
+      res.json(result);
     } catch (error) {
       communicationError(res, error);
     }

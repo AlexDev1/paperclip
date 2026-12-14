@@ -1,4 +1,8 @@
 export type PaperclipSemanticActionId =
+  | "communication.read"
+  | "communication.submitPlan"
+  | "communication.submitReport"
+  | "communication.reportStatus"
   | "search_api"
   | "call_api"
   | "set_task_title"

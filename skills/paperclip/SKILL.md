@@ -868,3 +868,30 @@ provider, and keep the agent assigned with `continuationPolicy: "wake_assignee"`
 so the answer resumes verification. A handoff comment asking the user to comment
 back or reassign the task is not a confirmation card. The card records the user's
 answer; verify the provider's gate and publish result before continuing.
+
+### Communication v1
+
+Read the policy and current revisions before planning or reporting. In Paperclip Runner use
+`communication_read`, `communication_submit_plan`, `communication_submit_report`, and
+`communication_report_status`. They use the current run's task. Direct MCP tools use the
+same names and accept a subject ID. Direct CLI uses:
+
+```bash
+paperclipai issue communication read "$PAPERCLIP_TASK_ID" --json
+paperclipai issue communication submit-plan "$PAPERCLIP_TASK_ID" --file plan.json --idempotency-key plan-v1 --json
+paperclipai issue communication submit-report "$PAPERCLIP_TASK_ID" --file report.json --idempotency-key final-v1 --json
+paperclipai issue communication report-status "$PAPERCLIP_TASK_ID" "$REPORT_ID" --json
+```
+
+A plan submission includes `baseContractRevision`, `basePlanRevisionId`, `facts`, and a
+versioned `contract`. Use the returned plan revision in the existing
+`request_confirmation` implementation handoff when the policy requires approval.
+An accepted contract publishes the plan. Wait for implementation authority before
+making changes when approval is required.
+
+A report submission includes `logicalResponseId`, `baseRevision`, `contractRevision`
+(or null), `kind`, and a structured payload with `version`, `title`, `status`, `summary`,
+and `chunks`. Each chunk has typed blocks with unique `blockId` values. Submit typed
+graphs and series when the policy requires visuals. Check report status before
+claiming delivery. Keep external-chat replies short and name any risk or blocker.
+Keep private task links and credentials inside Paperclip.

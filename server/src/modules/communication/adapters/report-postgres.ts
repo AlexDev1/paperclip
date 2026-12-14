@@ -2,8 +2,9 @@ import {
   assets, communicationDeliveryOutbox as outbox, communicationReports as reports,
   heartbeatRuns, issues, workContractHeads, type Db,
 } from "@paperclipai/db";
-import { and, asc, desc, eq, gt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lte, notInArray, or, sql } from "drizzle-orm";
 import { reportContentHash, reportDigest, reportRenderChannel, reportSubject, type ReportSubject, type ReportSubmission } from "../application/reports.js";
+import { boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { CommunicationFailure } from "../domain/revisions.js";
 import { reportForAudience, reportMarkdown, reportTemplateVersion } from "../domain/renderer.js";
 
@@ -62,7 +63,7 @@ export function createPostgresReportStore(
         if (actor.type === "agent") {
           const [run] = actor.runId ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, subject.companyId), eq(heartbeatRuns.agentId, actor.id),
-            or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id)),
+            eq(boundRunIssueIdSql(), issue.id),
           )) : [];
           if (!run) throw new CommunicationFailure("policy_denied", "A run on the report subject is required");
         }
@@ -108,6 +109,14 @@ export function createPostgresReportStore(
         await audit(tx, subject, actor, "communication.report_submitted", report);
         return reportStatus(report);
       });
+    },
+
+    async hasFinalReport(subject: ReportSubject, runId: string) {
+      const [row] = await db.select({ id: reports.id }).from(reports).where(and(
+        identity(subject), eq(reports.runId, runId), eq(reports.kind, "final"),
+        notInArray(reports.state, ["failed", "superseded"]),
+      )).limit(1);
+      return !!row;
     },
 
     async list(subject: ReportSubject) {

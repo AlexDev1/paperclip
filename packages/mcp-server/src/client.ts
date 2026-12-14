@@ -25,6 +25,7 @@ export class PaperclipApiError extends Error {
 export interface JsonRequestOptions {
   body?: unknown;
   includeRunId?: boolean;
+  headers?: { "Idempotency-Key": string; "If-Match"?: string };
 }
 
 function isWriteMethod(method: string): boolean {
@@ -84,6 +85,7 @@ export class PaperclipApiClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.config.apiKey}`,
       Accept: "application/json",
+      ...options.headers,
     };
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";

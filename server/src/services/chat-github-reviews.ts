@@ -1,3 +1,4 @@
+import { communicationChatPublication } from "../modules/communication/index.js";
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
@@ -1206,10 +1207,15 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
             return currentSource;
           };
           const operation = action.payload.operation;
+          const prepareReply = (body: string, draft = false) => communicationChatPublication(db)(
+            source.issue, { id: source.run.agentId, runId: source.run.id },
+            { responseId: action.id, text: body, draft }, projectSafeChatPublicationText,
+          );
           let receipt: Record<string, unknown>;
           if (operation === "comment" || operation === "update_comment") {
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
-              body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
+              body: await prepareReply(String(action.payload.body), operation === "update_comment"),
+              final: operation === "comment", versionAt: action.createdAt,
             }, async () => assertPublicationAuthority(await scope(session, true), action));
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
               receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
@@ -1235,7 +1241,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                   body: {
                     commit_id: parsed.reviewedCommit,
                     event: parsed.event,
-                    body: `${projectSafeChatPublicationText(parsed.body)}\n\n${publicationMarker}`,
+                    body: `${projectSafeChatPublicationText(await prepareReply(parsed.body))}\n\n${publicationMarker}`,
                   },
                 },
               ));
@@ -1310,7 +1316,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
               if (!currentSummarySource.policy.publishSummary)
                 throw forbidden("Summary publication is disabled");
               const published = await writeGitHubResponseComment(db, source, api, lease, {
-                body: `${summary}\n\n${summaryMarker}`, final: true, versionAt: action.createdAt,
+                body: `${await prepareReply(summary)}\n\n${summaryMarker}`, final: true, versionAt: action.createdAt,
               }, async () => { await currentHead(review.headSha); });
               summaryReceipt = { id: Number(published.id), html_url: published.url };
               receipts.summary = { id: published.id, url: published.url, digest: hash(summary) };

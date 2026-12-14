@@ -30,6 +30,29 @@ describe("paperclip MCP tools", () => {
     vi.restoreAllMocks();
   });
 
+  it("uses the bound run for communication policy, report submission and status", async () => {
+    const reportId = "55555555-5555-4555-8555-555555555555";
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(mockJsonResponse({ reportId })));
+    vi.stubGlobal("fetch", fetchMock);
+    const subject = { subject: "conversation", subjectId: "44444444-4444-4444-8444-444444444444" };
+    await getTool("communication_read").execute(subject);
+    await getTool("communication_submit_report").execute({ ...subject, idempotencyKey: "report-1", report: {
+      logicalResponseId: "final", baseRevision: 0, contractRevision: null, kind: "final",
+      payload: { version: 1, title: "Result", status: "Done", summary: "Tests passed.", chunks: [
+        { blocks: [{ type: "paragraph", blockId: "test", text: "One test passed." }] },
+      ] },
+    } });
+    await getTool("communication_report_status").execute({ ...subject, reportId });
+    const base = `http://localhost:3100/api/conversations/${subject.subjectId}`;
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      `${base}/communication`, `${base}/reports`, `${base}/reports/${reportId}`,
+    ]);
+    for (const [, request] of fetchMock.mock.calls) {
+      expect(request.headers["X-Paperclip-Run-Id"]).toBe(makeClient().defaults.runId);
+    }
+    expect(fetchMock.mock.calls[1]?.[1].headers["Idempotency-Key"]).toBe("report-1");
+  });
+
   it("adds auth headers and run id to mutating requests", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       mockJsonResponse({ ok: true }),
@@ -123,6 +146,8 @@ describe("paperclip MCP tools", () => {
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({
       title: "Assigned follow-up",
+      visibility: "open",
+      allowDuplicate: false,
       workMode: "standard",
       priority: "medium",
       assigneeAgentId: "22222222-2222-2222-2222-222222222222",

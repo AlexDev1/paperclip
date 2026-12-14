@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { readFile, writeFile } from "node:fs/promises";
 import {
   addIssueCommentSchema,
+  submitCommunicationReportSchema,
   acceptIssueThreadInteractionSchema,
   cancelIssueThreadInteractionSchema,
   checkoutIssueSchema,
@@ -187,6 +188,59 @@ interface TreeHoldListOptions extends BaseClientOptions {
 
 export function registerIssueCommands(program: Command): void {
   const issue = program.command("issue").description("Issue operations");
+  const communication = issue.command("communication").description("Read policy and publish plans or structured reports");
+  type CommunicationOptions = Parameters<typeof resolveCommandContext>[0] & {
+    conversation?: boolean; file: string; idempotencyKey: string;
+  };
+  const subjectPath = (id: string, conversation?: boolean) =>
+    `/api/${conversation ? "conversations" : "issues"}/${encodeURIComponent(id)}`;
+
+  addCommonClientOptions(communication.command("read <id>").option("--conversation", "Use a conversation subject")
+    .action(async (id: string, opts: CommunicationOptions) => {
+      try {
+        const ctx = resolveCommandContext(opts);
+        printOutput(await ctx.api.get(`${subjectPath(id, opts.conversation)}/communication`), { json: ctx.json });
+      } catch (error) { handleCommandError(error); }
+    }));
+
+  addCommonClientOptions(communication.command("submit-plan <id>")
+    .requiredOption("--file <path>", "Read the JSON contract submission from this file")
+    .requiredOption("--idempotency-key <key>", "Caller-stable retry key")
+    .action(async (id: string, opts: CommunicationOptions) => {
+      try {
+        const ctx = resolveCommandContext(opts);
+        const body = JSON.parse(await readFile(opts.file, "utf8"));
+        const base = body?.baseContractRevision;
+        if (!Number.isInteger(base) || base < 0 || base >= 2147483647) throw new Error("baseContractRevision must be a non-negative revision");
+        const result = await ctx.api.put(`${subjectPath(id)}/communication/contract`, body, {
+          headers: { "Idempotency-Key": opts.idempotencyKey, "If-Match": `"${base}"` },
+        });
+        printOutput(result, { json: ctx.json });
+      } catch (error) { handleCommandError(error); }
+    }));
+
+  addCommonClientOptions(communication.command("submit-report <id>").option("--conversation", "Use a conversation subject")
+    .requiredOption("--file <path>", "Read the structured JSON report submission from this file")
+    .requiredOption("--idempotency-key <key>", "Caller-stable retry key")
+    .action(async (id: string, opts: CommunicationOptions) => {
+      try {
+        const ctx = resolveCommandContext(opts);
+        const body = submitCommunicationReportSchema.parse(JSON.parse(await readFile(opts.file, "utf8")));
+        const result = await ctx.api.post(`${subjectPath(id, opts.conversation)}/reports`, body, {
+          headers: { "Idempotency-Key": opts.idempotencyKey },
+        });
+        printOutput(result, { json: ctx.json });
+      } catch (error) { handleCommandError(error); }
+    }));
+
+  addCommonClientOptions(communication.command("report-status <id> <reportId>").option("--conversation", "Use a conversation subject")
+    .action(async (id: string, reportId: string, opts: CommunicationOptions) => {
+      try {
+        const ctx = resolveCommandContext(opts);
+        printOutput(await ctx.api.get(`${subjectPath(id, opts.conversation)}/reports/${encodeURIComponent(reportId)}`), { json: ctx.json });
+      } catch (error) { handleCommandError(error); }
+    }));
+
 
   addCommonClientOptions(
     issue

@@ -12,7 +12,11 @@ import type {
 
 const NAMESPACE: Readonly<Record<PaperclipSemanticActionId, string>> =
   Object.freeze({
-    set_task_title: "active_task",
+    "communication.read": "active_task",
+  "communication.submitPlan": "active_task",
+  "communication.submitReport": "active_task",
+  "communication.reportStatus": "active_task",
+  set_task_title: "active_task",
     send_chat_message: "active_task",
   set_task_monitor: "continuation",
     search_api: "api_fallback",

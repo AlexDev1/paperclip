@@ -95,7 +95,7 @@ export function reportMarkdown(report: CommunicationReportV1, kind: Kind, except
   return parts.join("\n\n") + "\n";
 }
 
-function graph(block: Extract<CommunicationReportBlock, { type: "graph" }>) {
+function graph(block: Extract<CommunicationReportBlock, { type: "graph" }>, print: boolean) {
   const levels = new Map([[block.nodes[0].id, 0]]);
   for (let level = 0; level < block.nodes.length; level++) {
     for (const { from, to } of block.edges) {
@@ -109,7 +109,7 @@ function graph(block: Extract<CommunicationReportBlock, { type: "graph" }>) {
       x: (i + 1) * 560 / (row.length + 1), y: 26 + level * 58, n: block.nodes.indexOf(node) + 1,
     }));
   }
-  const marker = `arrow-${block.blockId}`;
+  const marker = `${print ? "print-" : ""}arrow-${block.blockId}`;
   const edges = block.edges.map(({ from, to }) => {
     const a = positions.get(from)!;
     const b = positions.get(to)!;
@@ -152,9 +152,9 @@ function chart(block: Extract<CommunicationReportBlock, { type: "series" }>) {
     </tbody></table>${sourceLink(block.sourceRef)}${paragraphs(details.slice(block.points.length + 1))}</figure>`;
 }
 
-function renderBlock(block: CommunicationReportBlock) {
+function renderBlock(block: CommunicationReportBlock, print = false) {
   switch (block.type) {
-    case "graph": return graph(block);
+    case "graph": return graph(block, print);
     case "series": return chart(block);
     case "steps": return list(block.items);
     case "source": return paragraphs([block.label]) + sourceLink(block.sourceRef);
@@ -174,16 +174,24 @@ export function renderCommunicationReport(
   const expected = new Set(checked.chunks.flatMap((chunk) => chunk.blocks.map(({ blockId }) => blockId)));
   const encoder = new TextEncoder();
   let size = 0;
+  function bounded(html: string) {
+    size += encoder.encode(html).byteLength;
+    if (size > 64 * 1024 * 1024 || performance.now() - start > 5_000) throw new Error("Report render limit exceeded");
+    return html;
+  }
   const sections = checked.chunks.map((chunk, index) => {
-    const blocks = chunk.blocks.map((block) => {
-      const html = `<div data-block-id="${escape(block.blockId)}">${renderBlock(block)}</div>`;
-      size += encoder.encode(html).byteLength;
-      if (size > 64 * 1024 * 1024 || performance.now() - start > 5_000) throw new Error("Report render limit exceeded");
-      return html;
-    });
-    return `<section id="section-${index + 1}"><h2>${escape(chunk.heading ?? `Раздел ${index + 1}`)}</h2>${blocks.join("")}</section>`;
+    const heading = escape(chunk.heading ?? `Раздел ${index + 1}`);
+    const blocks = chunk.blocks.map((block) =>
+      bounded(`<div data-block-id="${escape(block.blockId)}">${renderBlock(block)}</div>`)).join("");
+    if (blocks.length < 2_000) return `<section id="section-${index + 1}"><h2>${heading}</h2>${blocks}</section>`;
+    // A closed details element can hide layout boxes even under print CSS.
+    // Render the same blocks outside it for print, with distinct SVG IDs.
+    const printed = chunk.blocks.map((block) => bounded(renderBlock(block, true))).join("");
+    return `<section id="section-${index + 1}"><details open><summary><h2>${heading}</h2></summary>${blocks}</details>
+      <div class="print-section"><h2>${heading}</h2>${printed}</div></section>`;
   });
   const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
   <title>${escape(checked.title)}</title><style>
   *{box-sizing:border-box}body{margin:auto;max-width:60rem;padding:clamp(1rem,4vw,3rem);font:1rem/1.55 system-ui,sans-serif;color:#192235;background:#fff}
   h1,h2{line-height:1.2}nav,section{border-top:1px solid #aab6c8;padding:.8rem 0}p,li{overflow-wrap:anywhere;white-space:pre-wrap}
@@ -191,7 +199,8 @@ export function renderCommunicationReport(
   svg{display:block;width:100%;max-width:40rem;height:auto}svg path{stroke:#315c80;fill:none;stroke-width:2}svg .arrow,svg rect{fill:#315c80}
   svg circle{fill:#ddebfa;stroke:#315c80}svg text{fill:#192235;font:12px system-ui}svg .zero{stroke:#657486;stroke-dasharray:4 3}
   th,td{padding:.25rem .65rem;text-align:left;border-bottom:1px solid #aab6c8;overflow-wrap:anywhere}table{width:100%;table-layout:fixed}
-  @media print{body{max-width:none;padding:0}nav{display:none}h2{break-after:avoid}}</style></head><body><header>
+  summary{cursor:pointer}summary h2{display:inline}.print-section{display:none}
+  @media print{body{max-width:none;padding:0}nav,details{display:none}.print-section{display:block}h2{break-after:avoid}}</style></head><body><header>
   <p>${labels[kind]} · ${escape(checked.status)}</p>
   ${revision ? `<p>Версия ${revision.number} · <time datetime="${revision.createdAt.toISOString()}">${revision.createdAt.toISOString()}</time></p>` : ""}<h1>${escape(checked.title)}</h1>${paragraphs([checked.summary])}</header>
   <nav aria-label="Оглавление"><ol>${checked.chunks.map((chunk, index) =>
