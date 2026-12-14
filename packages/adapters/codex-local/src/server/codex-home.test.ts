@@ -1039,6 +1039,36 @@ describe("evaluateCodexCredentialReadiness", () => {
     }
   });
 
+  it.each([
+    { managedHome: true, explicit: "", expected: "3000" },
+    { managedHome: true, explicit: '"mcp_optional_startup_grace_ms" = 0\n', expected: "0" },
+    { managedHome: false, explicit: "", expected: undefined },
+  ])("bounds optional MCP startup only for managed homes without an override: %j", async ({ managedHome, explicit, expected }) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-mcp-grace-"));
+    try {
+      const configPath = path.join(root, "config.toml");
+      const original = explicit + '[features]\nshell_snapshot = false\n';
+      await fs.writeFile(configPath, original);
+      const input = {
+        codexHome: root, managedHome, apiBaseUrl: "https://paperclip.example",
+        gateways: [{ name: "projects", endpointPath: "/mcp", bearerToken: "fixture" }],
+      };
+      await writeManagedCodexMcpConfig(input);
+      await writeManagedCodexMcpConfig(input);
+      const config = await fs.readFile(configPath, "utf8");
+      const settings = [...config.matchAll(/^"?mcp_optional_startup_grace_ms"?\s*=\s*(\d+)/gm)];
+      expect(settings.map(match => match[1])).toEqual(expected ? [expected] : []);
+      if (expected) expect(settings[0].index).toBeLessThan(config.indexOf("[features]"));
+      // Provider routing can prepend a root setting between invocations.
+      const provider = 'model_provider = "fixture"\n';
+      await fs.writeFile(configPath, provider + config);
+      await writeManagedCodexMcpConfig({ ...input, gateways: [] });
+      expect(await fs.readFile(configPath, "utf8")).toBe(provider + original);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("restricts permissions on an existing managed MCP config", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-mcp-config-"));
     try {
@@ -1124,8 +1154,9 @@ describe("stageCodexHomeForSync", () => {
   it.each([
     { extraArgs: ["--profile", "selected"], args: ["--profile", "ignored"], expectedModel: "selected-model" },
     { extraArgs: ["--full-auto"], args: ["--profile", "ignored"], expectedModel: undefined },
+    { extraArgs: ["--full-auto"], args: ["--profile", "ignored"], expectedModel: undefined, version: "0.177.4" },
     { extraArgs: [], args: ["--profile", "legacy"], expectedModel: "legacy-model" },
-  ])("uses effective CLI arguments when materializing an export profile: %j", async ({ extraArgs, args, expectedModel }) => {
+  ])("uses effective CLI arguments when materializing an export profile: %j", async ({ extraArgs, args, expectedModel, version = "0.170.0" }) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-profile-policy-"));
     const companyId = randomUUID();
     const home = path.join(root, "instances", "default", "companies", companyId, "codex-home");
@@ -1140,7 +1171,7 @@ describe("stageCodexHomeForSync", () => {
       const command = path.join(root, "fake-codex");
       await fs.writeFile(command, `#!${process.execPath}
 const fs = require("node:fs"), path = require("node:path");
-if (process.argv.includes("--version")) { console.log("codex-cli 0.170.0"); process.exit(0); }
+if (process.argv.includes("--version")) { console.log("codex-cli ${version}"); process.exit(0); }
 process.stdin.resume();
 process.stdin.on("end", () => {
   const argv = process.argv.slice(2), index = argv.indexOf("--profile");
