@@ -314,10 +314,13 @@ export function setupLiveEventsWebSocketServer(
   }, 30000);
   pingInterval.unref();
 
+  let revalidating = false;
   const sessionRevalidationInterval = setInterval(() => {
+    if (revalidating) return;
     const clients = [...sessionByClient.entries()];
     if (!clients.length) return;
-    void activeBrowserSessionIds(db, clients.map(([, session]) => session.id))
+    revalidating = true;
+    void activeBrowserSessionIds(db, [...new Set(clients.map(([, session]) => session.id))])
       .then(activeIds => {
         for (const [socket, session] of clients) {
           if (!activeIds.has(session.id) && socket.readyState === WebSocket.OPEN) {
@@ -330,7 +333,8 @@ export function setupLiveEventsWebSocketServer(
         for (const [socket] of clients) {
           if (socket.readyState === WebSocket.OPEN) socket.close(1011, "session verification failed");
         }
-      });
+      })
+      .finally(() => { revalidating = false; });
   }, 1000);
   sessionRevalidationInterval.unref();
 
