@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { authSessions } from "@paperclipai/db";
 import { activityToastIdentity } from "../realtime/activity-toast-identity.js";
 import { WebSocket } from "ws";
 import { describe, expect, it, vi } from "vitest";
@@ -22,7 +23,11 @@ vi.mock("../services/heartbeat-run-privacy.js", () => ({
 vi.mock("../services/case-access.js", () => ({
   canActorReadCase: async (_db: unknown, _actor: unknown, record: { id: string }) => record.id !== "hidden-case",
 }));
-function database(onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {}, conversationAgentId: string | null = null) {
+function database(
+  onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {},
+  conversationAgentId: string | null = null,
+  session?: { id: string; userId: string; expiresAt: Date; active: boolean },
+) {
   return { select: (fields: Record<string, unknown> = {}) => {
     let table = "";
     const query = {
@@ -31,8 +36,11 @@ function database(onPredicate: (kind: "where" | "join", condition: SQL) => void 
       where: (condition: SQL) => { onPredicate("where", condition); return query; },
       orderBy: () => query,
       then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(table === "instance_settings"
-        ? [{ id: "settings", general: { censorUsernameInLogs: false }, experimental: {} }] : []).then(resolve),
+        ? [{ id: "settings", general: { censorUsernameInLogs: false }, experimental: {} }]
+        : table === "company_memberships" && session ? [{ companyId: "company" }]
+        : table === getTableName(authSessions) && session?.active && session.expiresAt.getTime() > Date.now() ? [{ id: session.id }] : []).then(resolve),
       limit: async () => {
+        if (table === getTableName(authSessions)) return session?.active && session.expiresAt.getTime() > Date.now() ? [{ id: session.id }] : [];
         if (table === "issues") return [{ id: "task", identifier: "PAP-1234", title: "Fix task notifications", conversationAgentId }];
         if (table === "company_memberships") return fields.name ? [{ name: "Alex Example", image: "/alex.png" }] : [{ id: "membership" }];
         if (table === "issue_comments") return fields.id ? [{ id: "verified-comment" }] : [{ body: "Ready for review" }];
@@ -44,6 +52,39 @@ function database(onPredicate: (kind: "where" | "join", condition: SQL) => void 
   } };
 }
 describe("authenticated activity notifications", () => {
+  it.each(["revoked", "expired"] as const)("closes an open session socket and rejects a new upgrade when the session is %s", async outcome => {
+    const session = { id: "session-1", userId: "viewer", expiresAt: new Date(Date.now() + 60_000), active: true };
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, database(undefined, null, session) as never, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => ({ session: { id: session.id, userId: session.userId }, user: { id: session.userId } }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`;
+    const socket = new WebSocket(url);
+    try {
+      await once(socket, "open");
+      const delivered = once(socket, "message");
+      publishLiveEvent({ companyId: "company", type: "agent.status", payload: { agentId: "agent", status: "running" } });
+      expect(JSON.parse((await delivered)[0].toString()).payload).toEqual({ agentId: "agent", status: "running" });
+
+      if (outcome === "revoked") session.active = false;
+      else session.expiresAt = new Date(Date.now() - 1);
+      await vi.waitFor(() => expect(socket.readyState).toBe(WebSocket.CLOSED), { timeout: 3_000, interval: 10 });
+      expect(wss.clients.size).toBe(0);
+
+      const rejected = new WebSocket(url);
+      const response = once(rejected, "unexpected-response");
+      const [, httpResponse] = await response as [WebSocket, import("node:http").IncomingMessage];
+      expect(httpResponse.statusCode).toBe(403);
+      httpResponse.destroy();
+    } finally {
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it("retains live delivery idle work until the identifier read settles after the last socket closes", async () => {
     const baseline = idleWorkSnapshot().active;
     let release!: () => void, entered!: () => void;
