@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Response } from "express";
-import { communicationDictionarySchema, communicationPolicyV1Schema } from "@paperclipai/shared";
+import express, { type RequestHandler, type Response } from "express";
+import { MAX_COMMUNICATION_REPORT_CHUNKS, MAX_COMMUNICATION_REPORT_CHUNK_BYTES, communicationDictionarySchema, communicationPolicyV1Schema } from "@paperclipai/shared";
 import { z } from "zod";
 import { CommunicationFailure } from "../modules/communication/index.js";
 
@@ -44,3 +44,23 @@ export function communicationRevisionHeader(value: string | undefined) {
   }
   return Number(revision);
 }
+
+const reportBodyParser = express.json({ limit: MAX_COMMUNICATION_REPORT_CHUNK_BYTES * MAX_COMMUNICATION_REPORT_CHUNKS + 16_384 });
+
+export const parseReportBody: RequestHandler = (req, res, next) => {
+  reportBodyParser(req, res, (error?: unknown) => {
+    if (error) {
+      const tooLarge = typeof error === "object" && "status" in error && error.status === 413;
+      communicationError(res, new CommunicationFailure(tooLarge ? "payload_too_large" : "invalid_contract",
+        tooLarge ? "Report body exceeds the size limit" : "Invalid report JSON"));
+      return;
+    }
+    const chunks: unknown = req.body?.payload?.chunks;
+    if (Array.isArray(chunks) && (chunks.length > MAX_COMMUNICATION_REPORT_CHUNKS ||
+      chunks.some((chunk) => Buffer.byteLength(JSON.stringify(chunk)) > MAX_COMMUNICATION_REPORT_CHUNK_BYTES))) {
+      communicationError(res, new CommunicationFailure("payload_too_large", "Report chunks exceed the size limit"));
+      return;
+    }
+    next();
+  });
+};

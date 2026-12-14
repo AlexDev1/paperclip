@@ -1,7 +1,9 @@
+import { pipeline } from "node:stream/promises";
+import { submitCommunicationReportSchema } from "@paperclipai/shared";
 import { communicationFactsSchema, workContractV1Schema } from "@paperclipai/shared";
 import { applyCommunicationTaskPreferences, communicationTaskPreferencesSchema } from "@paperclipai/shared";
-import { CommunicationFailure, createCommunication, hasCommunicationExecutionAuthority, issueCommunicationDecision, issueSourceRevision } from "../modules/communication/index.js";
-import { communicationError, communicationRevisionHeader } from "./communication.js";
+import { CommunicationFailure, createCommunication, createCommunicationReports, reportAssetNamespace, reportStatus, reportSubject, hasCommunicationExecutionAuthority, issueCommunicationDecision, issueSourceRevision } from "../modules/communication/index.js";
+import { communicationError, communicationRevisionHeader, parseReportBody } from "./communication.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -3991,7 +3993,7 @@ export function issueRoutes(
   const issueDetailEtag = privateJsonEtag();
   router.use((req, res, next) => {
     // The chat bootstrap is `no-store`: always a fresh body, never a 304.
-    if (/^\/issues\/[^/]+(?:\/|$)/.test(req.path) && !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(req.path)) {
+    if (/^\/issues\/[^/]+(?:\/|$)/.test(req.path) && !/^\/issues\/[^/]+\/(?:chat-bootstrap|communication|reports)(?:\/|$)/i.test(req.path)) {
       issueDetailEtag(req, res, next);
       return;
     }
@@ -9801,17 +9803,24 @@ export function issueRoutes(
     res.json(removed);
   });
 
-  async function readCommunication(req: Request, res: Response, subject: "issue" | "conversation") {
+  const communicationReports = createCommunicationReports(db);
+  async function getCommunicationSubject(req: Request, res: Response, subject: "issue" | "conversation") {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Communication subject is unavailable",
       { code: "subject_not_found", message: "Communication subject is unavailable" });
-    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return null;
+    if ((subject === "conversation") !== isConversation(issue) ||
+      (subject === "conversation" && (req.actor.type === "agent"
+        ? issue.conversationAgentId !== req.actor.agentId
+        : req.actor.type !== "board" || issue.conversationUserId !== req.actor.userId))) {
+      throw new CommunicationFailure("subject_not_found", "Communication subject is unavailable");
+    }
+    return issue;
+  }
+
+  async function readCommunication(req: Request, res: Response, subject: "issue" | "conversation") {
     try {
-      if ((subject === "conversation") !== isConversation(issue) ||
-        (subject === "conversation" && (req.actor.type === "agent"
-          ? issue.conversationAgentId !== req.actor.agentId
-          : req.actor.type !== "board" || issue.conversationUserId !== req.actor.userId))) {
-        throw new CommunicationFailure("subject_not_found", "Communication subject is unavailable");
-      }
+      const issue = await getCommunicationSubject(req, res, subject);
+      if (!issue) return;
       const communication = createCommunication(db);
       const agentId = req.actor.type === "agent" ? req.actor.agentId : issue.assigneeAgentId;
       const agent = agentId ? await agentsSvc.getById(agentId) : null;
@@ -9831,7 +9840,7 @@ export function issueRoutes(
         ),
         plan: plan ? { documentId: plan.id, revisionId: plan.latestRevisionId } : null,
         contract: current ? { revision: current.revision, body: current.body, planRevisionId: current.planRevisionId, handoffInteractionId: current.handoffInteractionId } : null,
-        reports: [],
+        reports: await communicationReports.list(reportSubject(issue)),
       });
     } catch (error) {
       communicationError(res, error);
@@ -9840,6 +9849,119 @@ export function issueRoutes(
 
   router.get("/issues/:id/communication", (req, res) => readCommunication(req, res, "issue"));
   router.get("/conversations/:id/communication", (req, res) => readCommunication(req, res, "conversation"));
+  for (const subjectKind of ["issue", "conversation"] as const) {
+    const path = subjectKind === "issue" ? "/issues/:id/reports" : "/conversations/:id/reports";
+    const unavailable = () => new CommunicationFailure("subject_not_found", "Report is unavailable");
+    const reportUrl = (subjectId: string, reportId: string) => `/api/${subjectKind}s/${subjectId}/reports/${reportId}`;
+
+    router.post(path, parseReportBody, async (req, res) => {
+      try {
+        const issue = await getCommunicationSubject(req, res, subjectKind);
+        if (!issue) return;
+        const actor = getActorInfo(req);
+        if (actor.actorType === "agent") {
+          if (actor.actorSource !== "agent_jwt" || !actor.runId || req.get("X-Paperclip-Run-Id") !== actor.runId) {
+            throw new CommunicationFailure("policy_denied", "A matching authenticated run is required");
+          }
+          if (subjectKind === "issue" && !(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+        } else {
+          assertBoard(req);
+        }
+        const key = req.get("Idempotency-Key");
+        if (!key || !/^[A-Za-z0-9_.:-]{1,128}$/u.test(key)) {
+          throw new CommunicationFailure("invalid_contract", "A valid Idempotency-Key is required");
+        }
+        const assignee = issue.assigneeAgentId ? await agentsSvc.getById(issue.assigneeAgentId) : null;
+        const effective = await createCommunication(db).resolvePolicy(issue.companyId, {
+          projectId: issue.projectId, role: assignee?.companyId === issue.companyId ? assignee.role : null,
+        });
+        if (effective.policy.mode === "off") throw new CommunicationFailure("policy_denied", "Communication reports are disabled");
+        const input = submitCommunicationReportSchema.parse(req.body);
+        const contract = subjectKind === "issue" && input.contractRevision !== null
+          ? await createCommunication(db).readContract(issue.companyId, issue.id) : null;
+        const requirements = contract?.revision === input.contractRevision && effective.policy.mode === "enforce" ? contract.decision : null;
+        const preferences = issue.communicationPreferences;
+        if (preferences?.format !== "text") {
+          const blocks = input.payload.chunks.flatMap((chunk) => chunk.blocks);
+          if (((preferences?.askVisual || requirements?.visual) && !blocks.some((block) => block.type === "graph")) ||
+            (requirements?.chart && !blocks.some((block) => block.type === "series"))) {
+            throw new CommunicationFailure("missing_visual", "The report is missing a required diagram or chart");
+          }
+        }
+        const { id: reportId, revision, state } = await communicationReports.submit(reportSubject(issue),
+          { type: actor.actorType, id: actor.actorId, runId: actor.actorType === "agent" ? actor.runId : null }, key, input);
+        const statusUrl = reportUrl(issue.id, reportId);
+        res.setHeader("Cache-Control", "private, no-store");
+        res.location(statusUrl).status(202).json({ reportId, revision, state, statusUrl });
+      } catch (error) {
+        communicationError(res, error);
+      }
+    });
+
+    router.get(`${path}/:reportId`, async (req, res) => {
+      try {
+        const issue = await getCommunicationSubject(req, res, subjectKind);
+        if (!issue) return;
+        const reportId = req.params.reportId as string;
+        if (!isUuidLike(reportId)) throw unavailable();
+        const report = await communicationReports.get(reportSubject(issue), reportId);
+        if (!report) throw unavailable();
+        const status = reportStatus(report, report.state === "failed" || report.state === "superseded" || (report.state === "published" && !report.htmlAssetId));
+        const url = reportUrl(issue.id, report.id);
+        res.setHeader("Cache-Control", "private, no-store");
+        res.json({ reportId: report.id, ...status, statusUrl: url,
+          previewUrl: status.htmlAvailable ? `${url}/preview` : null,
+          downloadUrl: status.htmlAvailable ? `${url}/download` : null });
+      } catch (error) {
+        communicationError(res, error);
+      }
+    });
+
+    for (const operation of ["preview", "download"] as const) {
+      router.get(`${path}/:reportId/${operation}`, async (req, res) => {
+        try {
+          const issue = await getCommunicationSubject(req, res, subjectKind);
+          if (!issue) return;
+          const reportId = req.params.reportId as string;
+          if (!isUuidLike(reportId)) throw unavailable();
+          const subject = reportSubject(issue);
+          const report = await communicationReports.get(subject, reportId);
+          if (!report) throw unavailable();
+          const asset = await communicationReports.getAsset(subject, report);
+          if (!asset || !asset.objectKey.startsWith(`${subject.companyId}/${reportAssetNamespace}/${report.id}/`) ||
+            asset.contentType !== "text/html") throw unavailable();
+          const object = await storage.getObject(subject.companyId, asset.objectKey);
+          res.set({
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "private, no-store",
+            "Content-Type": "text/html; charset=utf-8", "Content-Length": String(asset.byteSize),
+          });
+          if (operation === "download") res.setHeader("Content-Disposition", 'attachment; filename="report.html"');
+          await pipeline(object.stream, res);
+        } catch (error) {
+          communicationError(res, error);
+        }
+      });
+    }
+
+    router.post(`${path}/:reportId/retry`, async (req, res) => {
+      try {
+        const issue = await getCommunicationSubject(req, res, subjectKind);
+        if (!issue) return;
+        assertBoard(req);
+        const reportId = req.params.reportId as string;
+        if (!isUuidLike(reportId)) throw unavailable();
+        const actor = getActorInfo(req);
+        const status = await communicationReports.retry(reportSubject(issue),
+          { type: "user", id: actor.actorId, runId: null }, reportId);
+        res.setHeader("Cache-Control", "private, no-store");
+        res.status(202).json({ ...status, reportId, statusUrl: reportUrl(issue.id, reportId) });
+      } catch (error) {
+        communicationError(res, error);
+      }
+    });
+  }
+
   router.put("/issues/:id/communication/preferences", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Communication subject is unavailable");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;

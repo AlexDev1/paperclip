@@ -1,5 +1,12 @@
 import type { Db } from "@paperclipai/db";
 import { documentService } from "../../services/documents.js";
+import { cleanupStorageFailure } from "../../storage/failure-cleanup.js";
+import type { StorageService } from "../../storage/types.js";
+import { createRunSecretRedactionRegistry } from "../../services/run-secret-redaction.js";
+import { redactSensitiveText } from "../../redaction.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
+import { createPostgresReportStore } from "./adapters/report-postgres.js";
+import { createCommunicationRenderWorker, reportAssetNamespace } from "./application/reports.js";
 import { persistActivity } from "../../services/activity-log.js";
 import { createPostgresCommunicationStore, findCommunicationExecutionBinding } from "./adapters/postgres.js";
 import { createCommunicationRevisionCommands } from "./application/revisions.js";
@@ -44,4 +51,27 @@ export async function hasCommunicationExecutionAuthority(
     projectId: binding.issue.projectId, role: binding.role,
   });
   return effective.policy.mode === "enforce" && effective.policyRevision === input.effectivePolicyRevision;
+}
+
+export { reportStatus } from "./adapters/report-postgres.js";
+export { reportAssetNamespace, reportSubject } from "./application/reports.js";
+
+export function createCommunicationReports(db: Db) {
+  return createPostgresReportStore(db, async (tx, subject, actor, action, report) => {
+    await persistActivity(tx as unknown as Db, {
+      companyId: subject.companyId, actorType: actor.type, actorId: actor.id, runId: actor.runId,
+      action, entityType: "communication_report", entityId: report.id, issueId: subject.subjectId,
+      details: { kind: report.kind, revision: report.revision },
+    });
+  }, (tx, id) => notifyDeliveryWork(tx, DELIVERY_QUEUES.communicationReports, id), async (companyId, runId) => {
+    if (!runId) return redactSensitiveText;
+    const redactRunSecret = await createRunSecretRedactionRegistry(db).redactorForRun(companyId, runId);
+    return (value) => redactSensitiveText(redactRunSecret(value));
+  });
+}
+
+export function communicationReportWorker(db: Db, storage: StorageService) {
+  return createCommunicationRenderWorker(createCommunicationReports(db), (input) => storage.putFile({
+    ...input, namespace: reportAssetNamespace, contentType: "text/html", originalFilename: "report.html",
+  }), (companyId, key) => cleanupStorageFailure((signal) => storage.deleteObject(companyId, key, { signal })));
 }
