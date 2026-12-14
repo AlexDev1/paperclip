@@ -47,7 +47,7 @@ import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
+import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns, issues } from "@paperclipai/db";
 import type {
   Environment,
   EnvironmentLease,
@@ -4619,6 +4619,7 @@ export function environmentRuntimeService(
       companyId: string;
       issueId?: string | null;
       executionWorkspaceId?: string | null;
+      expectedIssueStatus?: "done" | "cancelled";
       failureReason?: string;
     }): Promise<EnvironmentRuntimeLeaseRecord[]> {
       const scopeConditions = [
@@ -4626,6 +4627,15 @@ export function environmentRuntimeService(
         input.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId) : undefined,
       ].filter((condition): condition is NonNullable<typeof condition> => Boolean(condition));
       if (scopeConditions.length === 0) return [];
+      // Serialize the cleanup claim with a concurrent status update. Once
+      // claimed, the lease is no longer eligible for reuse by a new run.
+      const terminalIssueCondition = input.expectedIssueStatus ? sql`EXISTS (
+        SELECT 1 FROM ${issues}
+        WHERE ${issues.id} = ${environmentLeases.issueId}
+          AND ${issues.companyId} = ${environmentLeases.companyId}
+          AND ${issues.status} = ${input.expectedIssueStatus}
+        FOR SHARE
+      )` : undefined;
 
       const leaseRows = await db
         .select()
@@ -4679,7 +4689,7 @@ export function environmentRuntimeService(
         const lease = await destroyClaimedSandboxLease({
           environment,
           leaseRow,
-          scopeCondition: and(...scopeConditions),
+          scopeCondition: and(...scopeConditions, terminalIssueCondition),
           failureReason: input.failureReason ?? "reusable_lease_destroyed",
         });
         if (!lease) continue;

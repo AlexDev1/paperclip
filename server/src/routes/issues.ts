@@ -8228,11 +8228,13 @@ export function issueRoutes(
     status: string;
     executionWorkspaceId?: string | null;
   }) {
+    if (!isClosedIssueStatus(issue.status)) return;
     try {
       await environmentRuntime.destroyReusableSandboxLeases({
         companyId: issue.companyId,
         issueId: issue.id,
         executionWorkspaceId: issue.executionWorkspaceId ?? null,
+        expectedIssueStatus: issue.status,
         failureReason: `issue_terminal_${issue.status}`,
       });
     } catch (err) {

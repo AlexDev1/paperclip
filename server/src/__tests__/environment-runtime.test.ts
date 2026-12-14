@@ -5920,6 +5920,47 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     },
   );
 
+  it("fences terminal sandbox cleanup when the issue reopens before the claim", async () => {
+    const seeded = await seedReusablePluginSandboxLease();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId,
+      title: "Reopened sandbox cleanup", status: "done", priority: "medium" });
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(environmentLeases).set({ issueId }).where(eq(environmentLeases.id, seeded.reusableLease.id));
+    const call = vi.fn(async () => undefined);
+    const originalService = environmentsModule.environmentService;
+    const serviceSpy = vi.spyOn(environmentsModule, "environmentService").mockImplementation(client => {
+      const service = originalService(client);
+      return { ...service, getById: async (id: string) => {
+        const environment = await service.getById(id);
+        if (id === seeded.environment.id) {
+          await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+        }
+        return environment;
+      } };
+    });
+    const workerManager = {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentDestroyLease"] }),
+    } as unknown as PluginWorkerManager;
+    const cleanup = { companyId: seeded.companyId, issueId, expectedIssueStatus: "done" as const };
+
+    try {
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+      expect(await runtime.destroyReusableSandboxLeases(cleanup)).toEqual([]);
+      expect(call).not.toHaveBeenCalled();
+      expect(await originalService(db).getLeaseById(seeded.reusableLease.id)).toMatchObject({ status: "active" });
+    } finally {
+      serviceSpy.mockRestore();
+    }
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+    const destroyed = await runtime.destroyReusableSandboxLeases(cleanup);
+    expect(destroyed).toHaveLength(1);
+    expect(destroyed[0]?.lease).toMatchObject({ id: seeded.reusableLease.id, cleanupStatus: "success" });
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
   it("destroys reusable plugin-backed sandbox leases scoped to an environment", async () => {
     const { pluginId, runId, reusableLease } = await seedReusablePluginSandboxLease();
     // The holding run is finished, so the reservation is stale and destroyable.

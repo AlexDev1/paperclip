@@ -469,6 +469,10 @@ collection, another close error from an owner without a task, or continuation
 of the same session still blocks replacement.
 A controller restart is not required for this stopped-owner reset path.
 
+When an issue enters a terminal status, Core checks that the issue still has that
+status when it claims its reusable sandbox lease for cleanup. If the issue was
+reopened before the claim, the lease stays available for a later run.
+
 Deleting an environment (with consent to destroy its reusable sandboxes) closes its
 idle warm owners first. An idle owner whose close cannot settle is retired the same
 way: one confirmed `stop`, the credential snapshot, `complete`, then instruction
