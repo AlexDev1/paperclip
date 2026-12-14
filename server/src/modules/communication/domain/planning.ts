@@ -16,11 +16,11 @@ export function restrictPolicy(parent: CommunicationPolicyV1, child: Communicati
 }
 
 export function issueCommunicationDecision(
-  priority: string,
+  _priority: string,
   policy: CommunicationPolicyV1,
   facts?: CommunicationFacts,
 ) {
-  const floor = priority === "critical" ? "critical" : priority === "high" || !facts ? "high" : "simple";
+  const floor = facts ? "simple" : "high";
   return decideCommunication({
     multiComponent: false, dependency: false, uncertainty: false, verification: false, transition: false,
     risk: "normal", comparison: "none", chars: 0, sections: 0, askVisual: false, askHtml: false,

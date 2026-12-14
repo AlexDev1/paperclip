@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -189,6 +189,55 @@ describe("codex execute — outbound auth copy-back restore contribution", () =>
       executionResult,
     };
   }
+
+  it("launches planning in empty scratch and preserves rotated OAuth through the original auth symlink", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-plan-test-"));
+    cleanupDirs.push(root);
+    savedCodexHomeEnv = process.env.CODEX_HOME;
+    vi.stubEnv("PAPERCLIP_HOME", path.join(root, "instance"));
+    const repo = path.join(root, "repo");
+    const home = path.join(root, "codex");
+    const authPath = path.join(root, "shared-auth.json");
+    const initial = subscriptionAuth({ accountId: "account-1", marker: "initial", lastRefresh: "2025-01-01T00:00:00Z" });
+    const rotated = subscriptionAuth({ accountId: "account-1", marker: "rotated", lastRefresh: "2025-01-02T00:00:00Z" });
+    await mkdir(repo);
+    await mkdir(home);
+    await writeFile(authPath, initial, { mode: 0o600 });
+    await symlink(authPath, path.join(home, "auth.json"));
+    let scratch: string | undefined;
+    let planningHome: string | undefined;
+    runChildProcess.mockImplementationOnce(async (...invocation) => {
+      const [, , , options] = invocation as unknown as [string, string, string[], {
+        cwd: string; stdin: string; env: Record<string, string>; inheritHostEnv: boolean;
+      }];
+      scratch = options.cwd;
+      planningHome = options.env.CODEX_HOME!;
+      expect(scratch).not.toBe(repo);
+      expect(await readdir(scratch)).toEqual([]);
+      expect(options.stdin).toContain(repo);
+      expect(options.inheritHostEnv).toBe(false);
+      expect(options.env.PAPERCLIP_API_KEY).toBe("planning-token");
+      expect(options.env.SLACK_BOT_TOKEN).toBeUndefined();
+      expect(await readFile(path.join(planningHome, "auth.json"), "utf8")).toBe(initial);
+      await writeFile(path.join(planningHome, "auth.json"), rotated);
+      return { exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: 321, startedAt: new Date().toISOString() };
+    });
+    const result = await execute({
+      runId: "run-planning",
+      authToken: "planning-token",
+      agent: { id: "agent-1", companyId: "company-1", name: "Codex", adapterType: "codex_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", env: { CODEX_HOME: home, SLACK_BOT_TOKEN: "tool-secret" } },
+      context: { paperclipCommunicationExecution: "planning_readonly", paperclipWorkspace: { cwd: repo, source: "project_primary" } },
+      onLog: async () => {},
+    });
+    expect(result.exitCode).toBe(0);
+    expect(scratch).toBeTruthy();
+    expect(await readFile(authPath, "utf8")).toBe(rotated);
+    expect((await lstat(path.join(home, "auth.json"))).isSymbolicLink()).toBe(true);
+    await expect(lstat(scratch!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(planningHome!)).rejects.toMatchObject({ code: "ENOENT" });
+  });
 
   it.each([true, false])("delivers configured service tokens to CLI shells while isolating host and provider credentials (identity: %s)", async (withIdentity) => {
     vi.stubEnv("DATABASE_URL", "postgres://operator:host-password@host/private");

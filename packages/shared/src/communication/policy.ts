@@ -21,6 +21,26 @@ export const communicationPolicyV1Schema = z.strictObject({
 export type CommunicationPolicyV1 = z.infer<typeof communicationPolicyV1Schema>;
 export type CommunicationLevel = (typeof communicationLevels)[number];
 
+const presentationPreferences = {
+  askVisual: z.boolean().default(false),
+  askHtml: z.boolean().default(false),
+};
+export const communicationTaskPreferencesSchema = z.discriminatedUnion("format", [
+  z.strictObject({ ...presentationPreferences, format: z.literal("automatic") }),
+  z.strictObject({ ...presentationPreferences, format: z.literal("text"), reason: z.string().trim().min(1).max(500) }),
+]);
+export type CommunicationTaskPreferences = z.infer<typeof communicationTaskPreferencesSchema>;
+
+export function applyCommunicationTaskPreferences<T extends Pick<ReturnType<typeof decideCommunication>, "visual" | "chart" | "html">>(
+  decision: T, preferences: CommunicationTaskPreferences | null | undefined,
+) {
+  if (!preferences) return decision;
+  if (preferences.format === "text") {
+    return { ...decision, visual: false, chart: false, html: false, presentationException: { format: "text" as const, reason: preferences.reason } };
+  }
+  return { ...decision, visual: decision.visual || preferences.askVisual, html: decision.html || preferences.askHtml };
+}
+
 export const defaultCommunicationPolicy: Readonly<CommunicationPolicyV1> = Object.freeze({
   version: 1,
   mode: "off",

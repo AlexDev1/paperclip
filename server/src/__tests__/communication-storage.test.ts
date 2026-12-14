@@ -6,8 +6,8 @@ import {
   activityLog, agents, heartbeatRuns, issueThreadInteractions, communicationDeliveryOutbox, communicationPolicies, communicationReports, companies, createDb,
   documentRevisions, documents, issueDocuments, issues, projects, workContractHeads, workContracts, type Db,
 } from "@paperclipai/db";
-import { defaultCommunicationPolicy, workContractV1Schema, type CommunicationFacts } from "@paperclipai/shared";
-import { createCommunication, hasCommunicationExecutionAuthority, isPlanningRequestAllowed, issueSourceRevision, linkCommunicationHandoff } from "../modules/communication/index.js";
+import { applyCommunicationTaskPreferences, defaultCommunicationPolicy, workContractV1Schema, type CommunicationFacts } from "@paperclipai/shared";
+import { createCommunication, hasCommunicationExecutionAuthority, isPlanningRequestAllowed, issueCommunicationDecision, issueSourceRevision, linkCommunicationHandoff } from "../modules/communication/index.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -18,6 +18,22 @@ const facts: CommunicationFacts = {
   multiComponent: true, dependency: true, uncertainty: true, verification: false, transition: false,
   risk: "normal", floor: "simple", comparison: "none", askVisual: false, askHtml: false, chars: 0, sections: 0,
 };
+
+it("uses task complexity facts rather than issue priority", () => {
+  const simple = { ...facts, multiComponent: false, dependency: false, uncertainty: false };
+  expect(issueCommunicationDecision("high", defaultCommunicationPolicy, simple)).toMatchObject({ level: "simple" });
+  expect(issueCommunicationDecision("critical", defaultCommunicationPolicy, simple)).toMatchObject({ level: "simple" });
+  expect(issueCommunicationDecision("low", defaultCommunicationPolicy)).toMatchObject({ level: "high" });
+});
+
+it("uses presentation preferences without changing task complexity", () => {
+  const decision = issueCommunicationDecision("high", defaultCommunicationPolicy);
+  const requested = { askVisual: true, askHtml: true };
+  expect(applyCommunicationTaskPreferences({ ...decision, visual: false }, { ...requested, format: "automatic" }))
+    .toMatchObject({ level: "high", visual: true, html: true });
+  expect(applyCommunicationTaskPreferences(decision, { ...requested, format: "text", reason: "Текст для рассылки" }))
+    .toMatchObject({ level: "high", visual: false, chart: false, html: false, presentationException: { reason: "Текст для рассылки" } });
+});
 
 describe("communication storage on migrated PostgreSQL", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -70,6 +86,24 @@ describe("communication storage on migrated PostgreSQL", () => {
       expect(await tx.select().from(communicationPolicies).where(eq(communicationPolicies.companyId, companyId)))
         .toEqual([]);
     });
+  });
+
+  it("stores a board user's presentation exception only in the issue's company", async () => {
+    const companyId = await createCompany();
+    const foreignId = await createCompany();
+    const { issueId } = await createIssueWithPlan(companyId);
+    const service = createCommunication(db);
+    const preferences = { format: "text", reason: "Только текст", askVisual: false, askHtml: false } as const;
+    const input = { companyId, issueId, userId: actor.id, preferences };
+    await expect(service.saveTaskPreferences({ ...input, companyId: foreignId })).rejects.toMatchObject({ code: "subject_not_found" });
+    await service.saveTaskPreferences(input);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.communicationPreferences).toEqual(preferences);
+    const [entry] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId)));
+    expect(entry).toMatchObject({ actorId: actor.id, action: "communication.preferences_updated", details: { preferences } });
+    await service.saveTaskPreferences({ ...input, preferences: null });
+    const [reset] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(reset?.communicationPreferences).toBeNull();
   });
 
   it("starts off, rejects a foreign project and logs one revision for concurrent writers", async () => {

@@ -799,6 +799,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // error), never only the happy path.
   let stagedCodexHomeDir: string | null = null;
   let planningHome: string | null = null;
+  let planningScratchDir: string | null = null;
+  let planningAuthTarget: string | null = null;
+  let planningRepository: string | null = null;
   let sshHostHome: Awaited<ReturnType<typeof readCodexSshHostHome>> | null = null;
   let sshHostProfilePath: string | null = null;
   let sshSessionState: Awaited<ReturnType<typeof prepareCodexSshSessionState>> | null = null;
@@ -823,11 +826,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const planningHomes = path.join(path.dirname(defaultCodexHome), "codex-planning");
       await fs.mkdir(planningHomes, { recursive: true, mode: 0o700 });
       planningHome = await fs.mkdtemp(path.join(planningHomes, "run-"));
-      const auth = await fs.readFile(path.join(effectiveCodexHome, "auth.json")).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return null;
-      });
-      if (auth) await fs.writeFile(path.join(planningHome, "auth.json"), auth, { mode: 0o600 });
+      planningScratchDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-planning-"));
+      planningRepository = await fs.realpath(cwd);
+      if (!configuredOpenAiApiKey) {
+        const authPath = path.join(effectiveCodexHome, "auth.json");
+        planningAuthTarget = await fs.realpath(authPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return authPath;
+        });
+        const auth = await fs.readFile(planningAuthTarget).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+        if (auth) await fs.writeFile(path.join(planningHome, "auth.json"), auth, { mode: 0o600 });
+      }
     }
     const runtimeConfigurationHome = planningHome ?? stagedCodexHomeDir ?? effectiveCodexHome;
     if (ctx.observability) {
@@ -1212,8 +1224,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         graceSec,
         onLog,
       });
-      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv);
-      const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
+      const processCwd = planningScratchDir ?? cwd;
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, processCwd, runtimeEnv);
+      const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, processCwd, runtimeEnv);
       if (observabilityProfile) {
         let qualified = false;
         try {
@@ -1323,7 +1336,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const shouldUseResumeDeltaPrompt = Boolean(resumeSessionId) && wakePrompt.length > 0;
         const promptInstructionsPrefix = shouldUseResumeDeltaPrompt ? "" : [
           instructionsPrefix,
-          planningReadonly ? "You are in planning_readonly. Inspect the workspace. Read GET /api/issues/{taskId}/communication, then publish the contract at PUT /api/issues/{taskId}/communication/contract and request human approval with an implementationHandoff card targeting the returned plan revision. Do not implement, change external state, or declare the task complete." : "",
+          planningRepository ? `You are in planning_readonly. Inspect the task repository at ${JSON.stringify(planningRepository)} as a read-only path. Read GET /api/issues/{taskId}/communication, then publish the contract at PUT /api/issues/{taskId}/communication/contract and request human approval with an implementationHandoff card targeting the returned plan revision. Do not implement, change external state, or declare the task complete.` : "",
         ].filter(Boolean).join("\n\n");
         const commandNotes = (() => {
           if (!instructionsFilePath) {
@@ -1433,7 +1446,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           await onMeta({
             adapterType: "codex_local",
             command: resolvedCommand,
-            cwd: effectiveExecutionCwd,
+            cwd: planningScratchDir ?? effectiveExecutionCwd,
             commandNotes: commandNotesWithFastMode,
             commandArgs: args.map((value, idx) => {
               if (idx === args.length - 1 && value !== "-") return `<prompt ${prompt.length} chars>`;
@@ -1523,7 +1536,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         try {
           const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
             onProcessStopped: providerStop.beginInvocation(),
-            cwd,
+            cwd: processCwd,
             env,
             inheritHostEnv: !planningReadonly,
             stdin: prompt,
@@ -1858,9 +1871,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // If the process dies before reaching this, the next
     // prepareCodexRuntimeConfig restores the original from the pre-run backup
     // written at prepare time.
-    if (planningHome) await fs.rm(planningHome, { recursive: true, force: true }).catch(async () => {
-      await onLog("stderr", "[paperclip] Failed to remove the Codex planning home.\n");
-    });
+    try {
+      if (planningHome && planningAuthTarget) {
+        const authFile = path.join(planningHome, "auth.json");
+        await copyBackCodexAuth({
+          readSandboxAuth: () => fs.readFile(authFile),
+          hostAuthPath: planningAuthTarget,
+          log: (line) => onLog("stderr", line),
+        }).catch(() => onLog("stderr", "[paperclip] Failed to save refreshed Codex planning credentials.\n"));
+      }
+    } finally {
+      for (const directory of [planningScratchDir, planningHome]) {
+        if (directory) await fs.rm(directory, { recursive: true, force: true }).catch(async () => {
+          await onLog("stderr", "[paperclip] Failed to remove a temporary Codex planning directory.\n");
+        });
+      }
+    }
     await observabilityProfile?.cleanup();
     await preparedRuntimeConfig.cleanup();
   }

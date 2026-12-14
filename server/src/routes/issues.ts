@@ -1,4 +1,5 @@
 import { communicationFactsSchema, workContractV1Schema } from "@paperclipai/shared";
+import { applyCommunicationTaskPreferences, communicationTaskPreferencesSchema } from "@paperclipai/shared";
 import { CommunicationFailure, createCommunication, hasCommunicationExecutionAuthority, issueCommunicationDecision, issueSourceRevision } from "../modules/communication/index.js";
 import { communicationError, communicationRevisionHeader } from "./communication.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
@@ -9823,7 +9824,11 @@ export function issueRoutes(
         contract.policyRevision === effective.revision && contract.planRevisionId === plan?.latestRevisionId ? contract : null;
       res.setHeader("Cache-Control", "no-store");
       res.json({
-        subject, ...effective, decision: current?.decision ?? issueCommunicationDecision(issue.priority, effective.policy),
+        subject, ...effective,
+        preferences: issue.communicationPreferences ?? null,
+        decision: applyCommunicationTaskPreferences(
+          current?.decision ?? issueCommunicationDecision(issue.priority, effective.policy), issue.communicationPreferences,
+        ),
         plan: plan ? { documentId: plan.id, revisionId: plan.latestRevisionId } : null,
         contract: current ? { revision: current.revision, body: current.body, planRevisionId: current.planRevisionId, handoffInteractionId: current.handoffInteractionId } : null,
         reports: [],
@@ -9835,6 +9840,22 @@ export function issueRoutes(
 
   router.get("/issues/:id/communication", (req, res) => readCommunication(req, res, "issue"));
   router.get("/conversations/:id/communication", (req, res) => readCommunication(req, res, "conversation"));
+  router.put("/issues/:id/communication/preferences", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Communication subject is unavailable");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    try {
+      assertBoard(req);
+      if (isConversation(issue)) throw new CommunicationFailure("subject_not_found", "Communication subject is unavailable");
+      const { preferences } = z.strictObject({ preferences: communicationTaskPreferencesSchema.nullable() }).parse(req.body);
+      await createCommunication(db).saveTaskPreferences({
+        companyId: issue.companyId, issueId: issue.id, userId: getActorInfo(req).actorId, preferences,
+      });
+      res.json({ preferences });
+    } catch (error) {
+      communicationError(res, error);
+    }
+  });
+
   const communicationContractWriteSchema = z.strictObject({
     baseContractRevision: z.number().int().nonnegative(),
     basePlanRevisionId: z.string().guid().nullable(),
@@ -9874,7 +9895,7 @@ export function issueRoutes(
         policy: effective.policy, priority: issue.priority, effectivePolicyRevision: effective.policyRevision,
       });
       res.setHeader("ETag", `"${result.revision}"`);
-      res.json({ revision: result.revision, planRevisionId: result.planRevisionId, decision: result.decision, state: "published" });
+      res.json({ revision: result.revision, planRevisionId: result.planRevisionId, decision: applyCommunicationTaskPreferences(result.decision, issue.communicationPreferences), state: "published" });
     } catch (error) {
       communicationError(res, error);
     }

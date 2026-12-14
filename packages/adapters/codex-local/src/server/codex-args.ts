@@ -50,7 +50,9 @@ export function buildCodexExecArgs(
   const explicitSandbox = policy.explicitSandbox;
   const args = ["exec", "--json"];
   if (options.planningReadonly) {
-    args.push("-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"');
+    args.push("-c", 'sandbox_mode="workspace-write"', "-c", "sandbox_workspace_write.network_access=true",
+      "-c", "sandbox_workspace_write.writable_roots=[]", "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+      "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", 'approval_policy="never"');
   } else if (!bypass && !explicitSandbox) {
     args.push("-c", 'sandbox_mode="workspace-write"');
     args.push("-c", `sandbox_workspace_write.network_access=${options.networkAccess !== false}`);
@@ -60,7 +62,7 @@ export function buildCodexExecArgs(
   // operator's extraArgs already carry it the injection would abort the run
   // with exit code 2. Skip the injection in that case and let the operator's
   // copy stand.
-  if (options.skipGitRepoCheck && !extraArgs.includes(SKIP_GIT_REPO_CHECK_FLAG)) {
+  if ((options.skipGitRepoCheck || options.planningReadonly) && !extraArgs.includes(SKIP_GIT_REPO_CHECK_FLAG)) {
     args.push(SKIP_GIT_REPO_CHECK_FLAG);
   }
   if (search && !options.planningReadonly) args.unshift("--search");
@@ -73,7 +75,7 @@ export function buildCodexExecArgs(
     args.push("-c", 'service_tier="fast"', "-c", "features.fast_mode=true");
   }
   if (extraArgs.length > 0) args.push(...extraArgs);
-  if (!bypass && options.networkAccess === false) {
+  if (!options.planningReadonly && !bypass && options.networkAccess === false) {
     args.push("-c", "sandbox_workspace_write.network_access=false");
   }
   if (!options.planningReadonly && options.resumeSessionId) args.push("resume", options.resumeSessionId, "-");

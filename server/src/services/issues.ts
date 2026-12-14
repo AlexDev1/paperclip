@@ -4888,6 +4888,7 @@ const issueListSelect = {
   privacyParentIssueId: issues.privacyParentIssueId,
   title: issues.title,
   titleNeedsGeneration: issues.titleNeedsGeneration,
+  communicationPreferences: issues.communicationPreferences,
   description: sql<string | null>`
     CASE
       WHEN ${issues.description} IS NULL THEN NULL

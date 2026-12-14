@@ -77,10 +77,17 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     const effective = await communication.resolvePolicy(agent.companyId, { projectId: issueRef?.projectId, role: agent.role });
     if (effective.policy.mode !== "off") {
       const companyScope = !issueRef || isConversation(issueContext);
-      context.paperclipCommunicationInstructions = communicationInstructions(companyScope);
+      const preferences = companyScope ? null : issueContext?.communicationPreferences;
+      const presentation = preferences?.format === "text" ? "Пользователь запросил ответ только текстом." : [
+        preferences?.askVisual ? "Пользователь запросил визуальный план." : "",
+        preferences?.askHtml ? "Пользователь запросил HTML-отчёт." : "",
+      ].filter(Boolean).join(" ");
+      context.paperclipCommunicationInstructions = [communicationInstructions(companyScope), presentation].filter(Boolean).join("\n");
+
       const fingerprint = {
         policyRevision: effective.policyRevision, instructionsHash: effective.instructionsHash,
         scope: companyScope ? "company" : "issue", execution: "standard",
+        presentation,
       };
       context.paperclipCommunicationFingerprint = fingerprint;
       if (issueRef && !companyScope && await communication.requiresApprovedPlan(

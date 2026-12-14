@@ -18,10 +18,10 @@ type Audit = (tx: Transaction, input: {
   actorId: string;
   runId?: string | null;
   action: string;
-  entityType: "communication_policy" | "work_contract";
+  entityType: "communication_policy" | "work_contract" | "issue";
   entityId: string;
   issueId?: string;
-  details: { revision: number; mode?: "off" | "observe" | "enforce" };
+  details: { revision: number; mode?: "off" | "observe" | "enforce" } | { preferences: Parameters<CommunicationRevisionStore["saveTaskPreferences"]>[0]["preferences"] };
 }) => Promise<void>;
 
 const policyScope = (companyId: string, scope: PolicyScope) => and(
@@ -84,6 +84,19 @@ export function createPostgresCommunicationStore(
           entityType: "communication_policy", entityId: row!.id, details: { revision, mode },
         });
         return policyRevision(row!);
+      });
+    },
+
+    async saveTaskPreferences({ companyId, issueId, userId, preferences }) {
+      await db.transaction(async (tx) => {
+        const [updated] = await tx.update(issues).set({ communicationPreferences: preferences }).where(and(
+          eq(issues.companyId, companyId), eq(issues.id, issueId), isNull(issues.conversationAgentId),
+        )).returning({ id: issues.id });
+        if (!updated) throw new CommunicationFailure("subject_not_found", "Communication subject is unavailable");
+        await audit(tx, {
+          companyId, actorType: "user", actorId: userId, action: "communication.preferences_updated",
+          entityType: "issue", entityId: issueId, issueId, details: { preferences },
+        });
       });
     },
 

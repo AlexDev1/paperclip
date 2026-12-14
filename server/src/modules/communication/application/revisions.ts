@@ -1,4 +1,4 @@
-import { clarityRuProfile, decideCommunication, workContractV1Schema, type CommunicationFacts, type CommunicationPolicyV1, type WorkContractV1 } from "@paperclipai/shared";
+import { clarityRuProfile, decideCommunication, workContractV1Schema, type CommunicationFacts, type CommunicationPolicyV1, type CommunicationTaskPreferences, type WorkContractV1 } from "@paperclipai/shared";
 import {
   CommunicationFailure, initialPolicy, normalizePolicy,
   type CommunicationActor, type PolicyScope, type PolicyValues,
@@ -42,6 +42,7 @@ type ContractRevision = Omit<SaveContractRevision, "actor" | "baseRevision" | "i
 export interface CommunicationRevisionStore {
   readPolicy(companyId: string, scope: PolicyScope): Promise<PolicyRevision | null>;
   savePolicy(input: SavePolicyRevision): Promise<PolicyRevision>;
+  saveTaskPreferences(input: { companyId: string; issueId: string; userId: string; preferences: CommunicationTaskPreferences | null }): Promise<void>;
   readCurrentPlanRevision(companyId: string, issueId: string): Promise<string | null>;
   readContract(companyId: string, issueId: string): Promise<ContractRevision | null>;
   saveContract(input: SaveContractRevision): Promise<ContractRevision>;
@@ -75,14 +76,12 @@ export function createCommunicationRevisionCommands(store: CommunicationRevision
       });
     },
     readContract: store.readContract,
+    saveTaskPreferences: store.saveTaskPreferences,
     async requiresApprovedPlan(
       issue: { companyId: string; id: string; title: string; description: string | null; priority: string; projectId: string | null },
       effective: { policy: CommunicationPolicyV1; revision: number; policyRevision: string },
     ) {
       if (effective.policy.mode !== "enforce") return false;
-      const minimum = issueCommunicationDecision(issue.priority, effective.policy);
-      if (minimum.level !== "high" && minimum.level !== "critical") return false;
-      if (issue.priority === "critical" || issue.priority === "high") return true;
       const contract = await store.readContract(issue.companyId, issue.id);
       if (!contract || contract.decision.assessedBy !== "user" || !contract.planRevisionId ||
         contract.sourceRevision !== issueSourceRevision(issue) || contract.policyRevision !== effective.revision ||

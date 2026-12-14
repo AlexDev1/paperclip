@@ -3,13 +3,15 @@ import { buildCodexExecArgs } from "./codex-args.js";
 import { resolveCodexLocalCliPolicy } from "../index.js";
 
 describe("buildCodexExecArgs", () => {
-  it("uses only the read-only planning policy regardless of saved execution settings", () => {
+  it("allows network from an isolated planning workspace without extra writable roots", () => {
     expect(buildCodexExecArgs({
       dangerouslyBypassApprovalsAndSandbox: true,
       extraArgs: ["--profile", "work"],
       search: true,
-    }, { planningReadonly: true, resumeSessionId: "old-session" }).args).toEqual([
-      "exec", "--json", "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"', "-",
+    }, { planningReadonly: true, resumeSessionId: "old-session", networkAccess: false }).args).toEqual([
+      "exec", "--json", "-c", 'sandbox_mode="workspace-write"', "-c", "sandbox_workspace_write.network_access=true",
+      "-c", "sandbox_workspace_write.writable_roots=[]", "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+      "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", 'approval_policy="never"', "--skip-git-repo-check", "-",
     ]);
   });
 
