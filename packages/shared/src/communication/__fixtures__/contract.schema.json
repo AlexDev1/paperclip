@@ -1,0 +1,20 @@
+{
+ "$schema":"https://json-schema.org/draft/2020-12/schema",
+ "title":"Paperclip work contract v1",
+ "type":"object","additionalProperties":false,
+ "required":["version","objective","constraints","steps","criteria","rollback","terms"],
+ "properties":{
+ "version":{"const":1},"objective":{"$ref":"#/$defs/text"},
+ "constraints":{"$ref":"#/$defs/texts"},"rollback":{"$ref":"#/$defs/text"},"terms":{"$ref":"#/$defs/texts"},
+ "steps":{"type":"array","minItems":1,"maxItems":100,"items":{
+ "type":"object","additionalProperties":false,"required":["id","owner","action","target","dependsOn","expected","onFailure"],
+ "properties":{"id":{"$ref":"#/$defs/id"},"owner":{"$ref":"#/$defs/text"},
+ "action":{"enum":["ANALYZE","PLAN","CREATE","UPDATE","VERIFY","REPORT","REQUEST_APPROVAL"]},
+ "target":{"$ref":"#/$defs/text"},"dependsOn":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/id"}},
+ "expected":{"$ref":"#/$defs/text"},"onFailure":{"enum":["STOP","REPLAN","ESCALATE"]}}}},
+ "criteria":{"type":"array","minItems":1,"maxItems":100,"items":{
+ "type":"object","additionalProperties":false,"required":["id","step","check","proof"],
+ "properties":{"id":{"$ref":"#/$defs/id"},"step":{"$ref":"#/$defs/id"},"check":{"$ref":"#/$defs/text"},"proof":{"$ref":"#/$defs/text"}}}}
+ },
+ "$defs":{"text":{"type":"string","minLength":1,"maxLength":4000,"pattern":"\\S"},"id":{"type":"string","pattern":"^[A-Z][0-9]{1,3}$"},"texts":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/text"}}}
+}
