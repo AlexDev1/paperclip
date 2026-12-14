@@ -28,7 +28,8 @@ export type SaveContractRevision = {
   actor: CommunicationActor;
   idempotencyKey: string;
   body: WorkContractV1;
-  decision: ReturnType<typeof decideCommunication> & { effectivePolicyRevision?: string; assessedBy?: "user" | "agent" };
+  decision: ReturnType<typeof decideCommunication> & Partial<ReturnType<typeof issueCommunicationDecision>>
+    & { effectivePolicyRevision?: string; assessedBy?: "user" | "agent" };
 };
 
 type PolicyRevision = PolicyValues & { revision: number; instructionsHash: string };
@@ -40,7 +41,8 @@ type ContractRevision = Omit<SaveContractRevision, "actor" | "baseRevision" | "i
 };
 
 export interface CommunicationRevisionStore {
-  readPolicy(companyId: string, scope: PolicyScope): Promise<PolicyRevision | null>;
+  readPolicy(companyId: string, scope: PolicyScope, revision?: number): Promise<PolicyRevision | null>;
+  listPolicyHistory(companyId: string, scope: PolicyScope, beforeRevision?: number): Promise<Array<{ revision: number; mode: CommunicationPolicyV1["mode"]; createdAt: Date }>>;
   savePolicy(input: SavePolicyRevision): Promise<PolicyRevision>;
   saveTaskPreferences(input: { companyId: string; issueId: string; userId: string; preferences: CommunicationTaskPreferences | null }): Promise<void>;
   readCurrentPlanRevision(companyId: string, issueId: string): Promise<string | null>;
@@ -54,6 +56,7 @@ export function createCommunicationRevisionCommands(store: CommunicationRevision
       return await store.readPolicy(companyId, { type: "company", id: companyId }) ?? initialPolicy();
     },
     readPolicy: store.readPolicy,
+    listPolicyHistory: store.listPolicyHistory,
     async resolvePolicy(companyId: string, scope: { projectId?: string | null; role?: string | null } = {}) {
       const company = await store.readPolicy(companyId, { type: "company", id: companyId }) ?? initialPolicy();
       const [project, role] = company.policy.mode === "off" ? [null, null] : await Promise.all([
@@ -66,6 +69,7 @@ export function createCommunicationRevisionCommands(store: CommunicationRevision
         revision: company.revision,
         policyRevision: communicationPolicyFingerprint([company.revision, project ? scope.projectId ?? null : null, project?.revision ?? 0, role ? scope.role ?? null : null, role?.revision ?? 0]),
         instructionsHash: company.instructionsHash,
+        inheritance: { company: company.revision, project: project?.revision ?? null, role: role?.revision ?? null },
       };
     },
     async savePolicy(input: Omit<SavePolicyRevision, "instructionsHash">) {

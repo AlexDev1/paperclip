@@ -1,5 +1,5 @@
 import {
-  clarityRuProfile, communicationLevels, communicationModes, decideCommunication,
+  clarityRuProfile, communicationLevels, communicationModes, complexityFactors, decideCommunication,
   type CommunicationFacts, type CommunicationPolicyV1, type WorkContractV1,
 } from "@paperclipai/shared";
 
@@ -21,12 +21,20 @@ export function issueCommunicationDecision(
   facts?: CommunicationFacts,
 ) {
   const floor = facts ? "simple" : "high";
-  return decideCommunication({
+  const input: CommunicationFacts = {
     multiComponent: false, dependency: false, uncertainty: false, verification: false, transition: false,
     risk: "normal", comparison: "none", chars: 0, sections: 0, askVisual: false, askHtml: false,
     ...facts,
     floor: communicationLevels[Math.max(communicationLevels.indexOf(floor), communicationLevels.indexOf(facts?.floor ?? "simple"))]!,
-  }, policy);
+  };
+  return {
+    ...decideCommunication(input, policy),
+    factors: complexityFactors.filter((factor) => input[factor]),
+    risk: input.risk,
+    floor: input.floor,
+    phaseFloor: input.phaseFloor,
+    provisional: !facts,
+  };
 }
 
 export function communicationInstructions(companyScope: boolean) {

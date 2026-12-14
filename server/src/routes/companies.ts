@@ -1,5 +1,5 @@
-import { communicationFactsSchema, decideCommunication } from "@paperclipai/shared";
-import { CommunicationFailure, createCommunication } from "../modules/communication/index.js";
+import { communicationFactsSchema, decideCommunication, measureClarity } from "@paperclipai/shared";
+import { CommunicationFailure, createCommunication, restrictPolicy } from "../modules/communication/index.js";
 import { communicationError, communicationPolicyWriteSchema, communicationRevisionHeader, communicationScopeSchema } from "./communication.js";
 import { createHash, randomUUID } from "node:crypto";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
@@ -1279,17 +1279,40 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     }
   }
 
+  function requestedCommunicationScope(req: Request, companyId: string) {
+    const scope = req.query.scope === undefined ? { type: "company" as const, id: companyId }
+      : communicationScopeSchema.parse({ type: req.query.scope, id: req.query.scopeId });
+    if (scope.type === "company" && scope.id !== companyId) {
+      throw new CommunicationFailure("subject_not_found", "Policy is unavailable");
+    }
+    return scope;
+  }
+
+  const policyRevisionQuery = z.string().regex(/^[1-9][0-9]{0,9}$/).transform(Number).pipe(z.number().lt(2147483647));
+
+  router.get("/:companyId/communication-policy/history", async (req, res) => {
+    try {
+      const companyId = communicationCompanyId(req);
+      assertCommunicationAdmin(req, companyId);
+      const scope = requestedCommunicationScope(req, companyId);
+      const before = policyRevisionQuery.optional().parse(req.query.before);
+      res.json(await createCommunication(db).listPolicyHistory(companyId, scope, before));
+    } catch (error) {
+      communicationError(res, error);
+    }
+  });
+
   router.get("/:companyId/communication-policy", async (req, res) => {
     try {
       const companyId = communicationCompanyId(req);
       if (!(await svc.getById(companyId))) throw new CommunicationFailure("subject_not_found", "Company is unavailable");
       const communication = createCommunication(db);
-      const scope = req.query.scope === undefined ? { type: "company" as const, id: companyId }
-        : communicationScopeSchema.parse({ type: req.query.scope, id: req.query.scopeId });
-      if (scope.type === "company" && scope.id !== companyId) throw new CommunicationFailure("subject_not_found", "Policy is unavailable");
-      if (scope.type !== "company") assertCommunicationAdmin(req, companyId);
-      const result = scope.type === "company" ? await communication.readCompanyPolicy(companyId)
-        : await communication.readPolicy(companyId, scope);
+      const scope = requestedCommunicationScope(req, companyId);
+      const revision = policyRevisionQuery.optional().parse(req.query.revision);
+      if (scope.type !== "company" || revision !== undefined) assertCommunicationAdmin(req, companyId);
+      const result = scope.type === "company" && revision === undefined ? await communication.readCompanyPolicy(companyId)
+        : await communication.readPolicy(companyId, scope, revision);
+      if (revision !== undefined && !result) throw new CommunicationFailure("subject_not_found", "Policy revision is unavailable");
       res.setHeader("ETag", `"${result?.revision ?? 0}"`);
       res.json(result ?? { policy: null, revision: 0, dictionary: [] });
     } catch (error) {
@@ -1320,9 +1343,20 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       if (!(await svc.getById(companyId))) throw new CommunicationFailure("subject_not_found", "Company is unavailable");
       const parsed = z.strictObject({
         facts: communicationFactsSchema, projectId: z.string().guid().optional(), role: z.string().min(1).max(50).optional(),
+        example: z.string().max(32_768).optional(), draft: communicationPolicyWriteSchema.omit({ scope: true }).optional(),
       }).parse(req.body);
-      const effective = await createCommunication(db).resolvePolicy(companyId, parsed);
-      res.json({ ...effective, decision: decideCommunication(parsed.facts, effective.policy) });
+      const communication = createCommunication(db);
+      const effective = await communication.resolvePolicy(companyId, parsed);
+      const project = parsed.example !== undefined && parsed.projectId
+        ? await communication.readPolicy(companyId, { type: "project", id: parsed.projectId }) : null;
+      const company = parsed.draft && parsed.projectId ? await communication.readCompanyPolicy(companyId) : null;
+      const proposed = parsed.draft?.policy;
+      const policy = !proposed ? effective.policy : !company ? proposed
+        : company.policy.mode === "off" ? company.policy : restrictPolicy(company.policy, proposed);
+      const dictionary = parsed.draft?.dictionary ?? project?.dictionary ?? [];
+      const clarity = parsed.example === undefined ? null
+        : measureClarity([{ kind: "explanation", text: parsed.example }], dictionary, policy.language, policy.styleTarget);
+      res.json({ ...effective, policy, decision: decideCommunication(parsed.facts, policy), clarity });
     } catch (error) {
       communicationError(res, error);
     }

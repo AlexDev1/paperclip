@@ -1,8 +1,8 @@
 import {
-  assets, communicationDeliveryOutbox as outbox, communicationReports as reports,
+  activityLog, assets, communicationDeliveryOutbox as outbox, communicationReports as reports,
   heartbeatRuns, issues, workContractHeads, type Db,
 } from "@paperclipai/db";
-import { and, asc, desc, eq, gt, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lte, notInArray, or, sql } from "drizzle-orm";
 import { reportContentHash, reportDigest, reportRenderChannel, reportSubject, type ReportSubject, type ReportSubmission } from "../application/reports.js";
 import { boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { CommunicationFailure } from "../domain/revisions.js";
@@ -123,11 +123,19 @@ export function createPostgresReportStore(
       const rows = await db.select({
         id: reports.id, logicalResponseId: reports.logicalResponseId, revision: reports.revision, kind: reports.kind,
         state: reports.state, errorCode: reports.errorCode, summaryText: reports.summaryText, createdAt: reports.createdAt,
-        publishedAt: reports.publishedAt, contractRevision: reports.contractRevision, htmlAssetId: reports.htmlAssetId,
+        publishedAt: reports.publishedAt, contractRevision: reports.contractRevision, htmlAssetId: reports.htmlAssetId, runId: reports.runId,
       }).from(reports).where(identity(subject)).orderBy(desc(reports.createdAt), desc(reports.id)).limit(50);
+      const ids = rows.map(({ id }) => id);
+      const authors = ids.length ? await db.select({
+        reportId: activityLog.entityId, id: activityLog.actorId, type: activityLog.actorType,
+      }).from(activityLog).where(and(
+        eq(activityLog.companyId, subject.companyId), eq(activityLog.entityType, "communication_report"),
+        eq(activityLog.action, "communication.report_submitted"), inArray(activityLog.entityId, ids),
+      )) : [];
+      const authorsByReport = new Map(authors.map(({ reportId, ...author }) => [reportId, author]));
       return rows.map((row) => {
         const { htmlAssetId, ...status } = row;
-        return { ...status, htmlAvailable: row.state === "published" && !!htmlAssetId };
+        return { ...status, author: authorsByReport.get(row.id) ?? null, htmlAvailable: row.state === "published" && !!htmlAssetId };
       });
     },
 

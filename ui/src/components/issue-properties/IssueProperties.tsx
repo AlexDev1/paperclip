@@ -93,6 +93,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { IssuePropertiesPlansTab } from "./IssuePropertiesPlansTab";
+import { useTaskCommunication } from "../communication/use-task-communication";
 import { IssuePropertiesArtifactsTab } from "./IssuePropertiesArtifactsTab";
 import { User, ArrowUpRight, Plus, X, GitBranch, FolderOpen, HardDrive, Check, Clock, RotateCcw, Loader2, CheckCircle2, ArchiveRestore, ChevronLeft } from "lucide-react";
 import { InlineEntitySelector, type InlineEntityOption } from "../InlineEntitySelector";
@@ -351,11 +352,12 @@ export function IssueProperties({
     Boolean(paneTabPlanDocument)
     || (paneTabAcceptedPlans?.length ?? 0) > 0
     || paneTabStandaloneDocuments.length > 0;
-  // Artifacts covers the same three sources the tab body composes: work
-  // products, documents (redundant with the Plan tab, intentionally), and
-  // attachments from agents and people.
+  const { data: communication } = useTaskCommunication(
+    issue.id, issue.companyId, Boolean(issue.conversationAgentId), taskChatShellEnabled,
+  );
   const hasArtifactsTab =
     (paneTabWorkProducts?.length ?? 0) > 0
+    || Boolean(communication?.reports.length)
     || paneTabStandaloneDocuments.length > 0
     || selectArtifactAttachments(paneTabAttachments, paneTabWorkProducts).length > 0;
   const [paneTab, setPaneTab] = useState<IssuePaneTab>("properties");
@@ -3359,6 +3361,7 @@ export function IssueProperties({
         <TabsContent value="artifacts">
           <IssuePropertiesArtifactsTab
             issue={issue}
+            hasCommunicationReports={Boolean(communication?.reports.length)}
             documentDeepLink={documentDeepLink?.tab === "artifacts" ? documentDeepLink : null}
           />
         </TabsContent>

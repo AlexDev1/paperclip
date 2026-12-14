@@ -1,3 +1,4 @@
+import { createCommunication } from "../modules/communication/index.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
@@ -4434,6 +4435,19 @@ export function agentRoutes(
       return;
     }
     res.json(await buildAgentDetail(agent));
+  });
+
+  router.get("/agents/:id/communication-policy", async (req, res) => {
+    assertBoard(req);
+    const agent = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    if (!agent || !(await assertAgentReadAllowed(req, res, agent))) return;
+    const communication = createCommunication(db);
+    const [effective, company] = await Promise.all([
+      communication.resolvePolicy(agent.companyId, { role: agent.role }),
+      communication.readCompanyPolicy(agent.companyId),
+    ]);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({ ...effective, basePolicy: company.policy, role: agent.role });
   });
 
   router.get("/agents/:id/configuration", async (req, res) => {

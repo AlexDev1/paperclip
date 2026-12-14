@@ -23,7 +23,7 @@ export { CommunicationFailure, type CommunicationActor, type PolicyScope } from 
 export { linkCommunicationHandoff } from "./adapters/postgres.js";
 export { isPlanningRequestAllowed } from "./domain/planning-request.js";
 export { issueSourceRevision } from "./application/planning-identities.js";
-export { communicationInstructions, issueCommunicationDecision } from "./domain/planning.js";
+export { communicationInstructions, issueCommunicationDecision, restrictPolicy } from "./domain/planning.js";
 
 export function createCommunication(db: Db) {
   return createCommunicationRevisionCommands(createPostgresCommunicationStore(db, async (tx, activity) => {
@@ -136,7 +136,7 @@ export function communicationOperations(db: Db) {
         decision: applyCommunicationTaskPreferences(
           current?.decision ?? issueCommunicationDecision(issue.priority, effective.policy), issue.communicationPreferences,
         ),
-        plan: plan ? { documentId: plan.id, revisionId: plan.latestRevisionId } : null,
+        plan: plan ? { documentId: plan.id, revisionId: plan.latestRevisionId, revisionNumber: plan.latestRevisionNumber } : null,
         contract: current ? { revision: current.revision, body: current.body, planRevisionId: current.planRevisionId,
           handoffInteractionId: current.handoffInteractionId } : null,
         reports: await reports.list(subject),

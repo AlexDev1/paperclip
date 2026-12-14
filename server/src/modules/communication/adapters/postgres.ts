@@ -4,7 +4,7 @@ import {
   issueDocuments, issues, issueThreadInteractions, projects, workContractHeads, workContracts,
   type Db,
 } from "@paperclipai/db";
-import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, lt, or, sql } from "drizzle-orm";
 import type { SaveContractRevision, CommunicationRevisionStore } from "../application/revisions.js";
 import { assertRevision, CommunicationFailure, type PolicyScope } from "../domain/revisions.js";
 
@@ -51,10 +51,19 @@ export function createPostgresCommunicationStore(
   writePlan: (tx: Transaction, input: SaveContractRevision, body: string) => Promise<string>,
 ): CommunicationRevisionStore {
   return {
-    async readPolicy(companyId, scope) {
-      const [row] = await db.select().from(communicationPolicies).where(policyScope(companyId, scope))
+    async readPolicy(companyId, scope, revision) {
+      const [row] = await db.select().from(communicationPolicies)
+        .where(and(policyScope(companyId, scope), revision === undefined ? undefined : eq(communicationPolicies.revision, revision)))
         .orderBy(desc(communicationPolicies.revision)).limit(1);
       return row ? policyRevision(row) : null;
+    },
+
+    async listPolicyHistory(companyId, scope, beforeRevision) {
+      return db.select({
+        revision: communicationPolicies.revision, mode: communicationPolicies.mode, createdAt: communicationPolicies.createdAt,
+      }).from(communicationPolicies)
+        .where(and(policyScope(companyId, scope), beforeRevision === undefined ? undefined : lt(communicationPolicies.revision, beforeRevision)))
+        .orderBy(desc(communicationPolicies.revision)).limit(25);
     },
 
     async savePolicy(input) {
