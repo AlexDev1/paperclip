@@ -1,3 +1,4 @@
+import { hasCommunicationExecutionAuthority, isPlanningRequestAllowed } from "../modules/communication/index.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -474,6 +475,23 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         companyId: claims.company_id,
         agentId: claims.sub,
       });
+      if (claims.planning_issue_id && (
+        identityRun?.status !== "running"
+        || !isPlanningRequestAllowed(claims.planning_issue_id, req.method, req.path, req.body)
+      )) {
+        _res.status(403).json({ code: "policy_denied", message: "This run is restricted to read-only planning", retryable: false });
+        return;
+      }
+      const communicationAuthority = identityRun?.contextSnapshot?.paperclipCommunicationAuthority as
+        Parameters<typeof hasCommunicationExecutionAuthority>[1] | undefined;
+      if (identityRun?.contextSnapshot?.paperclipCommunicationExecution === "implementation" &&
+        !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
+        (!communicationAuthority || communicationAuthority.runId !== claims.run_id ||
+          communicationAuthority.agentId !== claims.sub || communicationAuthority.companyId !== claims.company_id ||
+          !(await hasCommunicationExecutionAuthority(db, communicationAuthority)))) {
+        _res.status(403).json({ code: "policy_denied", message: "The approved communication plan is no longer current", retryable: false });
+        return;
+      }
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
@@ -531,6 +549,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         keyId: undefined,
         keyScope: normalizeAgentApiKeyScope(claims.key_scope),
         runId: claims.run_id,
+        ...(claims.planning_issue_id ? { planningIssueId: claims.planning_issue_id } : {}),
         onBehalfOfUserId,
         ...(claims.authorizing_user_id ? { authorizingUserId: claims.authorizing_user_id } : {}),
         identityContextId: identityRun?.activeIdentityContextId ?? null,

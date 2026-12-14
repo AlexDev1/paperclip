@@ -87,6 +87,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     agent.id,
   );
   const sessionConfigMetadataInput = {
+      communication: context.paperclipCommunicationFingerprint,
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
       effectiveAdapterConfig: runtimeConfig,

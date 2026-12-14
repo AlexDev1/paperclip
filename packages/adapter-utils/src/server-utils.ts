@@ -2307,12 +2307,13 @@ export function selectPaperclipTaskMarkdown(
     context?.paperclipTaskMarkdownAssignment ?? context?.paperclipTaskMarkdown,
     "",
   ).trim();
-  if (!full) return "";
   if (options.resumedSession !== true) {
+    const profile = asString(context?.paperclipCommunicationInstructions, "").trim();
     const guidance = options.includeCommunicationGuidance === false
       ? "" : selectInitialCommunicationGuidance(context, options);
-    return joinPromptSections([guidance, full]);
+    return joinPromptSections([profile, full ? guidance : "", full]);
   }
+  if (!full) return "";
   const wake = normalizePaperclipWakePayload(context?.paperclipWake);
   if (!wake) return full;
   if (
@@ -4966,6 +4967,7 @@ export async function runChildProcess(
   args: string[],
   opts: {
     cwd: string;
+    inheritHostEnv?: boolean;
     env: Record<string, string>;
     timeoutSec: number;
     graceSec: number;
@@ -4987,7 +4989,7 @@ export async function runChildProcess(
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
   return new Promise<RunProcessResult>((resolve, reject) => {
     const rawMerged: NodeJS.ProcessEnv = {
-      ...sanitizeInheritedPaperclipEnv(process.env),
+      ...(opts.inheritHostEnv === false ? {} : sanitizeInheritedPaperclipEnv(process.env)),
       ...opts.env,
     };
 

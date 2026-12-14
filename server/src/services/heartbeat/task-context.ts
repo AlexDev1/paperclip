@@ -1,3 +1,5 @@
+import { resolveTaskWatchdogMutationScope } from "../task-watchdog-scope.js";
+import { communicationInstructions, createCommunication, hasCommunicationExecutionAuthority, issueSourceRevision } from "../../modules/communication/index.js";
 import { createHash } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { companies, issueThreadInteractions } from "@paperclipai/db";
@@ -32,7 +34,7 @@ type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecu
 
 export interface HeartbeatTaskContextInput {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id">;
-  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType">;
+  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> & Partial<Pick<typeof agents.$inferSelect, "role">>;
   task: {
     issueRef: Pick<IssueContext,
       "id" | "identifier" | "title" | "status" | "priority" | "workMode" |
@@ -62,6 +64,50 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const { issueRef, issueContext, context, taskSession } = input.task;
   const { trustPreset, experimentalInstanceSettings } = input.policy;
   const { issuesSvc, getPinnedSkillTestContext } = input.services;
+  delete context.paperclipCommunicationInstructions;
+  delete context.paperclipCommunicationFingerprint;
+  delete context.paperclipCommunicationExecution;
+  delete context.paperclipCommunicationAuthority;
+  const watchdog = context.taskWatchdog ? await resolveTaskWatchdogMutationScope(db, {
+    type: "agent", agentId: agent.id, companyId: agent.companyId, runId: run.id,
+  }) : null;
+  const isWatchdogRun = watchdog?.kind === "watchdog" && watchdog.watchdogIssueId === issueRef?.id;
+  if (!isWatchdogRun && issueRef?.workMode !== "skill_test") {
+    const communication = createCommunication(db);
+    const effective = await communication.resolvePolicy(agent.companyId, { projectId: issueRef?.projectId, role: agent.role });
+    if (effective.policy.mode !== "off") {
+      const companyScope = !issueRef || isConversation(issueContext);
+      context.paperclipCommunicationInstructions = communicationInstructions(companyScope);
+      const fingerprint = {
+        policyRevision: effective.policyRevision, instructionsHash: effective.instructionsHash,
+        scope: companyScope ? "company" : "issue", execution: "standard",
+      };
+      context.paperclipCommunicationFingerprint = fingerprint;
+      if (issueRef && !companyScope && await communication.requiresApprovedPlan(
+        { ...issueRef, companyId: agent.companyId }, effective,
+      )) {
+        const sourceRevision = issueSourceRevision(issueRef);
+        const review = parseObject(context.planReviewInteraction);
+        const revisionId = readNonEmptyString(parseObject(review.acceptedTargetRevision).revisionId);
+        const interactionId = readNonEmptyString(review.id);
+        const authority = review.implementationHandoff === true && revisionId && interactionId ? {
+          companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id,
+          interactionId, planRevisionId: revisionId, policyRevision: effective.revision, sourceRevision,
+          effectivePolicyRevision: effective.policyRevision,
+        } : null;
+        if (authority && await hasCommunicationExecutionAuthority(db, authority)) {
+          context.paperclipCommunicationAuthority = authority;
+          context.paperclipCommunicationExecution = fingerprint.execution = "implementation";
+        } else if (agent.adapterType === "codex_local") {
+          context.paperclipCommunicationExecution = fingerprint.execution = "planning_readonly";
+        } else {
+          throw new ConfigurationIncompleteFailure("Communication enforce requires an approved plan or a supported read-only planning adapter.", {
+            configurationIncomplete: { reason: "communication_planning_unavailable", actionUrl: `/issues/${issueRef.id}` },
+          });
+        }
+      }
+    }
+  }
   const admittedScope = parseObject(context.paperclipAgentJwtScope);
   if (!input.policy.recovering || (admittedScope.kind !== "standard" && admittedScope.kind !== "skill_test")) {
     const savedIssue = parseObject(context.paperclipIssue);

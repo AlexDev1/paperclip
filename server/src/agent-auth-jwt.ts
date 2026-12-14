@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { normalizeAgentApiKeyScope, type AgentApiKeyScope } from "@paperclipai/shared";
+import { isUuidLike, normalizeAgentApiKeyScope, type AgentApiKeyScope } from "@paperclipai/shared";
 import { resolvePaperclipInstanceId } from "./home-paths.js";
 
 interface JwtHeader {
@@ -14,6 +14,7 @@ export interface LocalAgentJwtClaims {
   run_id: string;
   responsible_user_id?: string | null;
   authorizing_user_id?: string;
+  planning_issue_id?: string;
   key_scope?: AgentApiKeyScope | null;
   iat: number;
   exp: number;
@@ -128,6 +129,7 @@ export function createLocalAgentJwt(
   responsibleUserId?: string | null,
   keyScope: AgentApiKeyScope = { kind: "standard" },
   authorizingUserId?: string,
+  planningIssueId?: string,
 ) {
   const config = jwtConfig();
   if (!config) return null;
@@ -140,6 +142,7 @@ export function createLocalAgentJwt(
     run_id: runId,
     responsible_user_id: responsibleUserId?.trim() || null,
     ...(authorizingUserId?.trim() ? { authorizing_user_id: authorizingUserId.trim() } : {}),
+    ...(planningIssueId ? { planning_issue_id: planningIssueId } : {}),
     ...(keyScope.kind === "standard" ? {} : { key_scope: keyScope }),
     iat: now,
     exp: now + config.ttlSeconds,
@@ -225,6 +228,9 @@ export function verifyLocalAgentJwt(token: string, options: { strictRunAuthority
   const iat = typeof claims.iat === "number" ? claims.iat : null;
   const exp = typeof claims.exp === "number" ? claims.exp : null;
   if (!sub || !adapterType || !runId || !iat || !exp) return null;
+  const planningIssueId = claims.planning_issue_id;
+  if (planningIssueId !== undefined &&
+    (adapterType !== "codex_local" || typeof planningIssueId !== "string" || !isUuidLike(planningIssueId))) return null;
   const companyId = claimedCompanyId;
 
   const now = Math.floor(Date.now() / 1000);
@@ -248,7 +254,7 @@ export function verifyLocalAgentJwt(token: string, options: { strictRunAuthority
   // issued by this instance can attest live authority.
   if (options.strictRunAuthority && (
     header.typ !== "JWT" || issuer !== config.issuer || audience !== config.audience
-    || instanceClaim !== config.instanceId || exp <= now || iat > now
+    || planningIssueId !== undefined || instanceClaim !== config.instanceId || exp <= now || iat > now
     || !Number.isInteger(iat) || !Number.isInteger(exp)
     || (Object.hasOwn(claims, "key_scope") && (!claims.key_scope || typeof claims.key_scope !== "object" || (claims.key_scope as { kind?: unknown }).kind !== "standard"))
   )) return null;
@@ -260,6 +266,7 @@ export function verifyLocalAgentJwt(token: string, options: { strictRunAuthority
     run_id: runId,
     ...(responsibleUserClaim !== undefined ? { responsible_user_id: responsibleUserClaim } : {}),
     ...(authorizingUserClaim ? { authorizing_user_id: authorizingUserClaim } : {}),
+    ...(planningIssueId ? { planning_issue_id: planningIssueId } : {}),
     ...(keyScopeClaim !== undefined ? { key_scope: keyScopeClaim } : {}),
     iat,
     exp,

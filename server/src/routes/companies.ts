@@ -1,3 +1,6 @@
+import { communicationFactsSchema, decideCommunication } from "@paperclipai/shared";
+import { CommunicationFailure, createCommunication } from "../modules/communication/index.js";
+import { communicationError, communicationPolicyWriteSchema, communicationRevisionHeader, communicationScopeSchema } from "./communication.js";
 import { createHash, randomUUID } from "node:crypto";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
@@ -1258,6 +1261,71 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       );
     }
     res.status(201).json(company);
+  });
+
+  function communicationCompanyId(req: Request) {
+    const companyId = req.params.companyId as string;
+    if (!hasCompanyAccess(req, companyId)) throw new CommunicationFailure("subject_not_found", "Company is unavailable");
+    assertCompanyAccess(req, companyId);
+    return companyId;
+  }
+
+  function assertCommunicationAdmin(req: Request, companyId: string) {
+    assertBoard(req);
+    const membership = req.actor.memberships?.find((item) => item.companyId === companyId);
+    if (req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin &&
+      !(membership?.status === "active" && (membership.membershipRole === "owner" || membership.membershipRole === "admin"))) {
+      throw new CommunicationFailure("policy_denied", "Company admin access is required");
+    }
+  }
+
+  router.get("/:companyId/communication-policy", async (req, res) => {
+    try {
+      const companyId = communicationCompanyId(req);
+      if (!(await svc.getById(companyId))) throw new CommunicationFailure("subject_not_found", "Company is unavailable");
+      const communication = createCommunication(db);
+      const scope = req.query.scope === undefined ? { type: "company" as const, id: companyId }
+        : communicationScopeSchema.parse({ type: req.query.scope, id: req.query.scopeId });
+      if (scope.type === "company" && scope.id !== companyId) throw new CommunicationFailure("subject_not_found", "Policy is unavailable");
+      if (scope.type !== "company") assertCommunicationAdmin(req, companyId);
+      const result = scope.type === "company" ? await communication.readCompanyPolicy(companyId)
+        : await communication.readPolicy(companyId, scope);
+      res.setHeader("ETag", `"${result?.revision ?? 0}"`);
+      res.json(result ?? { policy: null, revision: 0, dictionary: [] });
+    } catch (error) {
+      communicationError(res, error);
+    }
+  });
+
+  router.put("/:companyId/communication-policy", async (req, res) => {
+    try {
+      const companyId = communicationCompanyId(req);
+      assertCommunicationAdmin(req, companyId);
+      const { scope = { type: "company", id: companyId }, ...values } = communicationPolicyWriteSchema.parse(req.body);
+      const result = await createCommunication(db).savePolicy({
+        ...values, companyId, scope, baseRevision: communicationRevisionHeader(req.get("If-Match")),
+        actor: { type: "user", id: getActorInfo(req).actorId },
+      });
+      res.setHeader("ETag", `"${result.revision}"`);
+      res.json(result);
+    } catch (error) {
+      communicationError(res, error);
+    }
+  });
+
+  router.post("/:companyId/communication-policy/evaluate", async (req, res) => {
+    try {
+      const companyId = communicationCompanyId(req);
+      assertCommunicationAdmin(req, companyId);
+      if (!(await svc.getById(companyId))) throw new CommunicationFailure("subject_not_found", "Company is unavailable");
+      const parsed = z.strictObject({
+        facts: communicationFactsSchema, projectId: z.string().guid().optional(), role: z.string().min(1).max(50).optional(),
+      }).parse(req.body);
+      const effective = await createCommunication(db).resolvePolicy(companyId, parsed);
+      res.json({ ...effective, decision: decideCommunication(parsed.facts, effective.policy) });
+    } catch (error) {
+      communicationError(res, error);
+    }
   });
 
   router.patch("/:companyId", async (req, res) => {

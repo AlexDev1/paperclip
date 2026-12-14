@@ -1,3 +1,6 @@
+import { communicationFactsSchema, workContractV1Schema } from "@paperclipai/shared";
+import { CommunicationFailure, createCommunication, hasCommunicationExecutionAuthority, issueCommunicationDecision, issueSourceRevision } from "../modules/communication/index.js";
+import { communicationError, communicationRevisionHeader } from "./communication.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -6006,6 +6009,33 @@ export function issueRoutes(
       }
       return assertFreshTaskWatchdogSourceMutation(res, watchdogScope, issue);
     }
+    if (req.actor.planningIssueId !== issue.id && req.method !== "GET" && req.method !== "HEAD" &&
+      !req.path.endsWith("/comments")) {
+      const communication = createCommunication(db);
+      const { policy } = await communication.readCompanyPolicy(issue.companyId);
+      if (policy.mode !== "off") {
+        const [subject, assignee] = await Promise.all([
+          svc.getById(issue.id),
+          agentsSvc.getById(issue.assigneeAgentId ?? actorAgentId),
+        ]);
+        if (subject && !isConversation(subject) && subject.workMode !== "skill_test") {
+          const effective = await communication.resolvePolicy(issue.companyId, {
+            projectId: issue.projectId, role: assignee?.companyId === issue.companyId ? assignee.role : null,
+          });
+          if (await communication.requiresApprovedPlan(subject, effective)) {
+            const runId = req.actor.runId;
+            const run = runId ? await heartbeat.getRun(runId) : null;
+            const binding = run?.contextSnapshot?.paperclipCommunicationAuthority as Parameters<typeof hasCommunicationExecutionAuthority>[1] | undefined;
+            if (!binding || binding.issueId !== issue.id || binding.runId !== runId ||
+              binding.companyId !== issue.companyId || binding.agentId !== actorAgentId ||
+              !(await hasCommunicationExecutionAuthority(db, binding))) {
+              res.status(409).json({ code: "policy_denied", message: "This task requires an approved plan", retryable: false });
+              return false;
+            }
+          }
+        }
+      }
+    }
     const boundaryDecision = await decideIssueAccess(
       req,
       issue,
@@ -9770,6 +9800,86 @@ export function issueRoutes(
     res.json(removed);
   });
 
+  async function readCommunication(req: Request, res: Response, subject: "issue" | "conversation") {
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Communication subject is unavailable",
+      { code: "subject_not_found", message: "Communication subject is unavailable" });
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    try {
+      if ((subject === "conversation") !== isConversation(issue) ||
+        (subject === "conversation" && (req.actor.type === "agent"
+          ? issue.conversationAgentId !== req.actor.agentId
+          : req.actor.type !== "board" || issue.conversationUserId !== req.actor.userId))) {
+        throw new CommunicationFailure("subject_not_found", "Communication subject is unavailable");
+      }
+      const communication = createCommunication(db);
+      const agentId = req.actor.type === "agent" ? req.actor.agentId : issue.assigneeAgentId;
+      const agent = agentId ? await agentsSvc.getById(agentId) : null;
+      const effective = await communication.resolvePolicy(issue.companyId, {
+        projectId: issue.projectId, role: agent?.companyId === issue.companyId ? agent.role : null,
+      });
+      const contract = subject === "issue" ? await communication.readContract(issue.companyId, issue.id) : null;
+      const plan = subject === "issue" ? await documentsSvc.getIssueDocumentByKey(issue.id, "plan") : null;
+      const current = contract?.sourceRevision === issueSourceRevision(issue) &&
+        contract.policyRevision === effective.revision && contract.planRevisionId === plan?.latestRevisionId ? contract : null;
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        subject, ...effective, decision: current?.decision ?? issueCommunicationDecision(issue.priority, effective.policy),
+        plan: plan ? { documentId: plan.id, revisionId: plan.latestRevisionId } : null,
+        contract: current ? { revision: current.revision, body: current.body, planRevisionId: current.planRevisionId, handoffInteractionId: current.handoffInteractionId } : null,
+        reports: [],
+      });
+    } catch (error) {
+      communicationError(res, error);
+    }
+  }
+
+  router.get("/issues/:id/communication", (req, res) => readCommunication(req, res, "issue"));
+  router.get("/conversations/:id/communication", (req, res) => readCommunication(req, res, "conversation"));
+  const communicationContractWriteSchema = z.strictObject({
+    baseContractRevision: z.number().int().nonnegative(),
+    basePlanRevisionId: z.string().guid().nullable(),
+    contract: workContractV1Schema,
+    facts: communicationFactsSchema,
+  });
+  router.put("/issues/:id/communication/contract", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Communication subject is unavailable",
+      { code: "subject_not_found", message: "Communication subject is unavailable" });
+    if (!issue || !(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    try {
+      if (isConversation(issue)) throw new CommunicationFailure("subject_not_found", "Communication subject is unavailable");
+      const actor = getActorInfo(req);
+      if (actor.actorType === "agent" &&
+        (actor.actorSource !== "agent_jwt" || !actor.runId || req.get("X-Paperclip-Run-Id") !== actor.runId)) {
+        throw new CommunicationFailure("policy_denied", "A matching authenticated run is required");
+      }
+      if (actor.actorType === "user") assertBoard(req);
+      const baseRevision = communicationRevisionHeader(req.get("If-Match"));
+      const { baseContractRevision, basePlanRevisionId, contract, facts } = communicationContractWriteSchema.parse(req.body);
+      if (baseContractRevision !== baseRevision) throw new CommunicationFailure("revision_conflict", "Contract revision and If-Match differ");
+      const idempotencyKey = req.get("Idempotency-Key");
+      if (!idempotencyKey || !/^[A-Za-z0-9_.:-]{1,128}$/.test(idempotencyKey)) {
+        throw new CommunicationFailure("invalid_contract", "A valid Idempotency-Key is required");
+      }
+      const communication = createCommunication(db);
+      const assignee = issue.assigneeAgentId ? await agentsSvc.getById(issue.assigneeAgentId) : null;
+      const effective = await communication.resolvePolicy(issue.companyId, {
+        projectId: issue.projectId, role: assignee?.companyId === issue.companyId ? assignee.role : null,
+      });
+      if (effective.policy.mode === "off") throw new CommunicationFailure("policy_denied", "Communication is disabled");
+      const result = await communication.saveContract({
+        companyId: issue.companyId, issueId: issue.id, sourceRevision: issueSourceRevision(issue),
+        policyRevision: effective.revision, baseRevision, planRevisionId: basePlanRevisionId, publishPlan: true,
+        handoffInteractionId: null, authorRunId: actor.actorType === "agent" ? actor.runId : null,
+        actor: { type: actor.actorType, id: actor.actorId }, idempotencyKey, body: contract, facts,
+        policy: effective.policy, priority: issue.priority, effectivePolicyRevision: effective.policyRevision,
+      });
+      res.setHeader("ETag", `"${result.revision}"`);
+      res.json({ revision: result.revision, planRevisionId: result.planRevisionId, decision: result.decision, state: "published" });
+    } catch (error) {
+      communicationError(res, error);
+    }
+  });
+
   router.get("/issues/:id/implementation-authority", async (req, res) => {
     const issueId = req.params.id as string;
     const requestedRunId = typeof req.query.runId === "string" ? req.query.runId.trim() : "";
@@ -9815,7 +9925,23 @@ export function issueRoutes(
       return;
     }
 
-    const planReview = readObject(readObject(run.contextSnapshot).planReviewInteraction);
+    const runContext = readObject(run.contextSnapshot);
+    const binding = readObject(runContext.paperclipCommunicationAuthority);
+    if (runContext.paperclipCommunicationExecution === "planning_readonly" ||
+      (runContext.paperclipCommunicationExecution === "implementation" &&
+        (typeof binding.sourceRevision !== "string" || typeof binding.policyRevision !== "number" ||
+          typeof binding.planRevisionId !== "string" || typeof binding.interactionId !== "string" ||
+          typeof binding.effectivePolicyRevision !== "string" ||
+          !(await hasCommunicationExecutionAuthority(db, {
+            companyId: issue.companyId, issueId: issue.id, agentId: run.agentId, runId: run.id,
+            sourceRevision: binding.sourceRevision, policyRevision: binding.policyRevision,
+            effectivePolicyRevision: binding.effectivePolicyRevision,
+            planRevisionId: binding.planRevisionId, interactionId: binding.interactionId,
+          }))))) {
+      res.status(409).json({ error: "The approved communication plan is no longer current" });
+      return;
+    }
+    const planReview = readObject(runContext.planReviewInteraction);
     const acceptedTarget = readObject(planReview.acceptedTargetRevision);
     const interactionId = readNonEmptyString(planReview.id);
     const acceptedPlanId = readNonEmptyString(acceptedTarget.documentId);
@@ -12278,7 +12404,7 @@ export function issueRoutes(
         createdByRunId: actor.runId ?? null,
         sourceTrust,
         lockedDocumentStrategy:
-          req.actor.type === "agent" ? "create_new_document" : "conflict",
+          req.actor.type === "agent" && !req.actor.planningIssueId ? "create_new_document" : "conflict",
       });
       const doc = result.document;
       const redirectedFromLockedDocument =
@@ -18287,6 +18413,24 @@ export function issueRoutes(
 
       const checkoutRunId = requireAgentRunId(req, res);
       if (req.actor.type === "agent" && !checkoutRunId) return;
+      if (req.actor.type === "agent" && checkoutRunId && issue.workMode !== "skill_test" && !isConversation(issue)) {
+        const communication = createCommunication(db);
+        const agent = await agentsSvc.getById(req.body.agentId);
+        const effective = await communication.resolvePolicy(issue.companyId, {
+          projectId: issue.projectId, role: agent?.companyId === issue.companyId ? agent.role : null,
+        });
+        if (await communication.requiresApprovedPlan(issue, effective)) {
+          const run = await heartbeat.getRun(checkoutRunId);
+          const binding = run?.contextSnapshot?.paperclipCommunicationAuthority as Parameters<typeof hasCommunicationExecutionAuthority>[1] | undefined;
+          if (!binding || binding.issueId !== issue.id || binding.runId !== checkoutRunId ||
+            binding.companyId !== issue.companyId || binding.agentId !== req.body.agentId ||
+            !(await hasCommunicationExecutionAuthority(db, binding))) {
+            res.status(409).json({ code: "policy_denied", message: "This task requires a dedicated run and an approved plan", retryable: false });
+            return;
+          }
+        }
+      }
+
       if (req.body.expectedStatuses.includes("blocked") && !(await assertAgentMayLeaveBlocked(req, res, issue, "in_progress"))) return;
 
       // Reopen the closed isolated workspace only after the run-id gate passes. A

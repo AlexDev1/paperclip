@@ -291,6 +291,7 @@ export interface PreparedAdapterExecutionTargetRuntime {
 
 export interface AdapterExecutionTargetProcessOptions {
   cwd: string;
+  inheritHostEnv?: boolean;
   env: Record<string, string>;
   stdin?: string;
   timeoutSec: number;
@@ -988,6 +989,7 @@ export async function runAdapterExecutionTargetProcess(
     onSpawn: options.onSpawn,
     terminalResultCleanup: options.terminalResultCleanup,
     localProcessSandbox: target?.kind === "local" || !target ? options.localProcessSandbox : null,
+    inheritHostEnv: options.inheritHostEnv,
     remoteExecution: adapterExecutionTargetToRemoteSpec(target),
   });
   // Closing an SSH client on timeout/disconnect does not prove the remote

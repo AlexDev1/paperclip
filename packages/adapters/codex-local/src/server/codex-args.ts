@@ -32,6 +32,7 @@ export function buildCodexExecArgs(
     resumeSessionId?: string | null;
     skipGitRepoCheck?: boolean;
     networkAccess?: boolean;
+    planningReadonly?: boolean;
   } = {},
 ): BuildCodexExecArgsResult {
   const record = asRecord(config);
@@ -43,9 +44,14 @@ export function buildCodexExecArgs(
   const search = asBoolean(record.search, false);
   const fastModeRequested = asBoolean(record.fastMode, false);
   const fastModeApplied = fastModeRequested && isCodexLocalFastModeSupported(model);
-  const { extraArgs, explicitSandbox, bypass } = resolveCodexLocalCliPolicy(record, options);
+  const policy = resolveCodexLocalCliPolicy(record, options);
+  const extraArgs = options.planningReadonly ? [] : policy.extraArgs;
+  const bypass = !options.planningReadonly && policy.bypass;
+  const explicitSandbox = policy.explicitSandbox;
   const args = ["exec", "--json"];
-  if (!bypass && !explicitSandbox) {
+  if (options.planningReadonly) {
+    args.push("-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"');
+  } else if (!bypass && !explicitSandbox) {
     args.push("-c", 'sandbox_mode="workspace-write"');
     args.push("-c", `sandbox_workspace_write.network_access=${options.networkAccess !== false}`);
   }
@@ -57,7 +63,7 @@ export function buildCodexExecArgs(
   if (options.skipGitRepoCheck && !extraArgs.includes(SKIP_GIT_REPO_CHECK_FLAG)) {
     args.push(SKIP_GIT_REPO_CHECK_FLAG);
   }
-  if (search) args.unshift("--search");
+  if (search && !options.planningReadonly) args.unshift("--search");
   if (bypass) args.push("--dangerously-bypass-approvals-and-sandbox");
   if (model) args.push("--model", model);
   if (modelReasoningEffort) {
@@ -70,7 +76,7 @@ export function buildCodexExecArgs(
   if (!bypass && options.networkAccess === false) {
     args.push("-c", "sandbox_workspace_write.network_access=false");
   }
-  if (options.resumeSessionId) args.push("resume", options.resumeSessionId, "-");
+  if (!options.planningReadonly && options.resumeSessionId) args.push("resume", options.resumeSessionId, "-");
   else args.push("-");
 
   return {

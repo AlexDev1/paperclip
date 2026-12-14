@@ -582,7 +582,18 @@ export async function ensureCodexSkillsInjected(
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
+  const planningReadonly = ctx.context.paperclipCommunicationExecution === "planning_readonly";
   const engineSelection = await resolveCodexExecutionEngineForRun(ctx);
+  if (planningReadonly && (
+    engineSelection.engine !== "cli" || !ctx.authToken
+    || adapterExecutionTargetIsRemote(readAdapterExecutionTarget({ executionTarget: ctx.executionTarget, legacyRemoteExecution: ctx.executionTransport?.remoteExecution }))
+  )) {
+    return {
+      exitCode: 1, signal: null, timedOut: false,
+      errorCode: "communication_planning_unavailable",
+      errorMessage: "Read-only planning requires a local Codex CLI and a scoped run token.",
+    };
+  }
   if (engineSelection.unavailableReason) {
     return {
       exitCode: 1,
@@ -607,7 +618,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ? DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE
       : DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   );
-  const command = asString(config.command, "codex");
+  const command = planningReadonly ? "codex" : asString(config.command, "codex");
   const model = asString(config.model, "");
 
   const workspaceContext = parseObject(context.paperclipWorkspace);
@@ -787,6 +798,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // here so the outer `finally` can remove it on every exit path (teardown and
   // error), never only the happy path.
   let stagedCodexHomeDir: string | null = null;
+  let planningHome: string | null = null;
   let sshHostHome: Awaited<ReturnType<typeof readCodexSshHostHome>> | null = null;
   let sshHostProfilePath: string | null = null;
   let sshSessionState: Awaited<ReturnType<typeof prepareCodexSshSessionState>> | null = null;
@@ -807,7 +819,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       await fs.writeFile(path.join(stagedCodexHomeDir, "config.toml"), sshHostHome.config, { mode: 0o600 });
       await fs.writeFile(path.join(stagedCodexHomeDir, ".paperclip-native-config-before"), sshHostHome.config, { mode: 0o600 });
     }
-    const runtimeConfigurationHome = stagedCodexHomeDir ?? effectiveCodexHome;
+    if (planningReadonly) {
+      const planningHomes = path.join(path.dirname(defaultCodexHome), "codex-planning");
+      await fs.mkdir(planningHomes, { recursive: true, mode: 0o700 });
+      planningHome = await fs.mkdtemp(path.join(planningHomes, "run-"));
+      const auth = await fs.readFile(path.join(effectiveCodexHome, "auth.json")).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (auth) await fs.writeFile(path.join(planningHome, "auth.json"), auth, { mode: 0o600 });
+    }
+    const runtimeConfigurationHome = planningHome ?? stagedCodexHomeDir ?? effectiveCodexHome;
     if (ctx.observability) {
       if (useSshHostAuth || isManagedCodexHomePath(process.env, agent.companyId, effectiveCodexHome)) {
         try {
@@ -833,7 +855,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       endpointPath: server.url,
       bearerToken: server.token,
     }));
-    const managedMcpGateways = mergeManagedCodexMcpGateways(
+    const managedMcpGateways = planningReadonly ? [] : mergeManagedCodexMcpGateways(
       runtimeMcpGateways,
       managedMcpGatewaysFromContext(context),
     );
@@ -1084,7 +1106,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (useSshHostAuth) {
         if (!sshHostHome) throw new Error("Remote Codex home was not resolved");
         env.CODEX_HOME = sshHostHome.home;
-      } else env.CODEX_HOME = remoteCodexHome ?? effectiveCodexHome;
+      } else env.CODEX_HOME = planningHome ?? remoteCodexHome ?? effectiveCodexHome;
       if (ctx.observability && (observabilityProfile || observabilityPreparationFailed)) applyObservabilityEnvironment(env, ctx.observability);
       if (authToken) {
         env.PAPERCLIP_API_KEY = authToken;
@@ -1105,8 +1127,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           Object.assign(env, paperclipBridge.env);
         }
       }
+      const planningEnvKeys = [
+        "PATH", "LANG", "LC_ALL", "TERM", "CODEX_HOME", "OPENAI_API_KEY",
+        "PAPERCLIP_API_URL", "PAPERCLIP_API_KEY", "PAPERCLIP_AGENT_ID", "PAPERCLIP_COMPANY_ID", "PAPERCLIP_RUN_ID", "PAPERCLIP_TASK_ID",
+      ];
+      if (planningHome) {
+        for (const key of Object.keys(env)) if (!planningEnvKeys.includes(key)) delete env[key];
+        env.HOME = planningHome;
+        if (process.env.PATH) env.PATH = process.env.PATH;
+        if (configuredOpenAiApiKey) env.OPENAI_API_KEY = configuredOpenAiApiKey;
+      }
       const effectiveEnv = Object.fromEntries(
-        Object.entries({ ...process.env, ...env }).filter(
+        Object.entries(planningReadonly ? env : { ...process.env, ...env }).filter(
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       );
@@ -1169,7 +1201,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       );
-      await ensureAdapterExecutionTargetRuntimeCommandInstalled({
+      if (!planningReadonly) await ensureAdapterExecutionTargetRuntimeCommandInstalled({
         runId,
         target: executionTarget,
         installCommand: ctx.runtimeCommandSpec?.installCommand,
@@ -1226,7 +1258,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const codexTransientFallbackMode = readCodexTransientFallbackMode(context);
       const forceSaferInvocation = fallbackModeUsesSaferInvocation(codexTransientFallbackMode);
       const forceFreshSession = fallbackModeUsesFreshSession(codexTransientFallbackMode);
-      const sessionId = canResumeSession && !forceFreshSession ? runtimeSessionId : null;
+      const sessionId = canResumeSession && !forceFreshSession && !planningReadonly ? runtimeSessionId : null;
       if (executionTargetIsRemote && runtimeSessionId && !canResumeSession) {
         await onLog(
           "stdout",
@@ -1289,7 +1321,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           includeCommunicationGuidance: false,
         });
         const shouldUseResumeDeltaPrompt = Boolean(resumeSessionId) && wakePrompt.length > 0;
-        const promptInstructionsPrefix = shouldUseResumeDeltaPrompt ? "" : instructionsPrefix;
+        const promptInstructionsPrefix = shouldUseResumeDeltaPrompt ? "" : [
+          instructionsPrefix,
+          planningReadonly ? "You are in planning_readonly. Inspect the workspace. Read GET /api/issues/{taskId}/communication, then publish the contract at PUT /api/issues/{taskId}/communication/contract and request human approval with an implementationHandoff card targeting the returned plan revision. Do not implement, change external state, or declare the task complete." : "",
+        ].filter(Boolean).join("\n\n");
         const commandNotes = (() => {
           if (!instructionsFilePath) {
             const notes = [repoAgentsNote];
@@ -1376,15 +1411,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           forceSaferInvocation ? { ...config, fastMode: false } : config,
           {
             resumeSessionId,
+            planningReadonly,
             skipGitRepoCheck: executionTargetIsSandbox,
             networkAccess: env.PAPERCLIP_RUNNER_NETWORK_ACCESS !== "disabled",
           },
         );
         const args = execArgs.args;
-        if (observabilityProfile) replaceCodexProfileArgs(args, observabilityProfile.name);
+        if (!planningReadonly && observabilityProfile) replaceCodexProfileArgs(args, observabilityProfile.name);
         else if (observabilityPreparationFailed) disableCodexObservabilityArgs(args);
         const pricingContext = execArgs.fastModeApplied ? { serviceTier: "fast" } : undefined;
-        const shellKeys = codexShellEnvironmentKeys(env, envConfigStrings, Boolean(ctx.agentIdentity));
+        const shellKeys = planningReadonly
+          ? Object.keys(env).filter((key) => key !== "OPENAI_API_KEY")
+          : codexShellEnvironmentKeys(env, envConfigStrings, Boolean(ctx.agentIdentity));
         args.unshift("-c", "features.shell_snapshot=false", "-c", 'shell_environment_policy.inherit="all"', "-c", "shell_environment_policy.ignore_default_excludes=true",
           "-c", `shell_environment_policy.include_only=${JSON.stringify(shellKeys)}`);
         const commandNotesWithFastMode =
@@ -1487,6 +1525,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             onProcessStopped: providerStop.beginInvocation(),
             cwd,
             env,
+            inheritHostEnv: !planningReadonly,
             stdin: prompt,
             timeoutSec,
             graceSec,
@@ -1819,6 +1858,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // If the process dies before reaching this, the next
     // prepareCodexRuntimeConfig restores the original from the pre-run backup
     // written at prepare time.
+    if (planningHome) await fs.rm(planningHome, { recursive: true, force: true }).catch(async () => {
+      await onLog("stderr", "[paperclip] Failed to remove the Codex planning home.\n");
+    });
     await observabilityProfile?.cleanup();
     await preparedRuntimeConfig.cleanup();
   }

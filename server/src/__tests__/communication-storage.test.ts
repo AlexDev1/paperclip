@@ -3,11 +3,11 @@ import { readFileSync } from "node:fs";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, communicationDeliveryOutbox, communicationPolicies, communicationReports, companies, createDb,
+  activityLog, agents, heartbeatRuns, issueThreadInteractions, communicationDeliveryOutbox, communicationPolicies, communicationReports, companies, createDb,
   documentRevisions, documents, issueDocuments, issues, projects, workContractHeads, workContracts, type Db,
 } from "@paperclipai/db";
 import { defaultCommunicationPolicy, workContractV1Schema, type CommunicationFacts } from "@paperclipai/shared";
-import { createCommunication } from "../modules/communication/index.js";
+import { createCommunication, hasCommunicationExecutionAuthority, isPlanningRequestAllowed, issueSourceRevision, linkCommunicationHandoff } from "../modules/communication/index.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -128,6 +128,83 @@ describe("communication storage on migrated PostgreSQL", () => {
     expect(await db.select().from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.action, "work_contract.revised"),
     ))).toHaveLength(2);
+  });
+
+  it("publishes a plan and binds a human-approved handoff to the current execution run", async () => {
+    const companyId = await createCompany();
+    const current = await createIssueWithPlan(companyId);
+    const [agent] = await db.insert(agents).values({
+      companyId, name: "Planner", role: "engineer", adapterType: "codex_local",
+    }).returning();
+    const [planning] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent!.id, scopeKind: "issue", issueId: current.issueId, status: "running",
+    }).returning();
+    const [issue] = await db.update(issues).set({
+      assigneeAgentId: agent!.id, checkoutRunId: planning!.id, executionRunId: planning!.id, status: "in_progress",
+    }).where(eq(issues.id, current.issueId)).returning();
+    const service = createCommunication(db);
+    await service.savePolicy({ companyId, scope: { type: "company", id: companyId }, baseRevision: 0, actor, dictionary: [], policy: { ...defaultCommunicationPolicy, mode: "enforce" } });
+    const effective = await service.resolvePolicy(companyId, { role: agent!.role });
+    const input = {
+      companyId, ...current, sourceRevision: issueSourceRevision(issue!), policyRevision: 1, baseRevision: 0,
+      actor: { type: "agent" as const, id: agent!.id }, authorRunId: planning!.id, handoffInteractionId: null,
+      idempotencyKey: "contract-planning", body, facts, publishPlan: true, effectivePolicyRevision: effective.policyRevision,
+    };
+    const published = await service.saveContract(input);
+    expect(published.planRevisionId).not.toBe(current.planRevisionId);
+    expect(await service.saveContract(input)).toEqual(published);
+    const [plan] = await db.select().from(documents).where(eq(documents.latestRevisionId, published.planRevisionId!));
+    expect(plan?.latestBody).toMatch(/^Plan\n\n<!-- paperclip-communication:begin/);
+
+    const [handoff] = await db.insert(issueThreadInteractions).values({
+      issueId: issue!.id, companyId, kind: "request_confirmation", status: "accepted",
+      sourceRunId: planning!.id, resolvedByUserId: actor.id,
+      result: { version: 1, outcome: "accepted" },
+      payload: {
+        version: 1, prompt: "Approve plan", implementationHandoff: { assigneeAgentId: agent!.id, projectId: null },
+        target: { type: "issue_document", issueId: issue!.id, key: "plan", documentId: plan!.id,
+          revisionId: published.planRevisionId!, revisionNumber: plan!.latestRevisionNumber },
+      },
+    }).returning();
+    await linkCommunicationHandoff(db, {
+      companyId, issueId: issue!.id, planRevisionId: published.planRevisionId!,
+      sourceRunId: planning!.id, interactionId: handoff!.id,
+    });
+    const [execution] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent!.id, scopeKind: "issue", issueId: issue!.id, status: "running",
+    }).returning();
+    const binding = {
+      companyId, issueId: issue!.id, agentId: agent!.id, runId: execution!.id,
+      interactionId: handoff!.id, planRevisionId: published.planRevisionId!,
+      policyRevision: 1, sourceRevision: input.sourceRevision, effectivePolicyRevision: effective.policyRevision,
+    };
+    await expect(hasCommunicationExecutionAuthority(db, binding)).resolves.toBe(false);
+    await db.update(issues).set({ checkoutRunId: execution!.id, executionRunId: execution!.id }).where(eq(issues.id, issue!.id));
+    await expect(hasCommunicationExecutionAuthority(db, binding)).resolves.toBe(true);
+    await expect(hasCommunicationExecutionAuthority(db, { ...binding, companyId: randomUUID() })).resolves.toBe(false);
+    await db.update(documents).set({ latestRevisionId: current.planRevisionId }).where(eq(documents.id, plan!.id));
+    await expect(hasCommunicationExecutionAuthority(db, binding)).resolves.toBe(false);
+    await db.update(documents).set({ latestRevisionId: published.planRevisionId }).where(eq(documents.id, plan!.id));
+    await service.savePolicy({
+      companyId, scope: { type: "role", id: agent!.role }, baseRevision: 0, actor,
+      dictionary: [], policy: { ...defaultCommunicationPolicy, mode: "observe" },
+    });
+    await expect(service.resolvePolicy(companyId, { role: agent!.role })).resolves.toMatchObject({ policy: { mode: "enforce" } });
+    await expect(hasCommunicationExecutionAuthority(db, binding)).resolves.toBe(false);
+  });
+
+  it("permits only the planning writes on the signed issue", () => {
+    const issueId = randomUUID();
+    const base = `/api/issues/${issueId}`;
+    expect(isPlanningRequestAllowed(issueId, "GET", base, null)).toBe(true);
+    expect(isPlanningRequestAllowed(issueId, "PUT", `${base}/documents/plan`, null)).toBe(true);
+    expect(isPlanningRequestAllowed(issueId, "PUT", `${base}/communication/contract`, null)).toBe(true);
+    expect(isPlanningRequestAllowed(issueId, "POST", `${base}/interactions`, {
+      kind: "request_confirmation", payload: { implementationHandoff: { assigneeAgentId: randomUUID() } },
+    })).toBe(true);
+    expect(isPlanningRequestAllowed(issueId, "POST", `${base}/interactions`, { kind: "request_confirmation" })).toBe(false);
+    expect(isPlanningRequestAllowed(issueId, "PATCH", base, null)).toBe(false);
+    expect(isPlanningRequestAllowed(issueId, "PUT", `/api/issues/${randomUUID()}/documents/plan`, null)).toBe(false);
   });
 
   it("rejects foreign outbox reports and deletes the company's communication data only", async () => {

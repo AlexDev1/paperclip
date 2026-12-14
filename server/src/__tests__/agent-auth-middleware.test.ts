@@ -411,6 +411,31 @@ describe("agent auth middleware", () => {
     });
   });
 
+  it("confines a signed planning token to the live run's planning actions", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const { db } = createDbState({
+      agent: { id: agentId, companyId },
+      run: { id: runId, companyId, agentId, status: "running" },
+    });
+    const token = createLocalAgentJwt(agentId, companyId, "codex_local", runId, null, { kind: "standard" }, undefined, issueId);
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    app.all("/api/issues/:id/:resource", (req, res) => {
+      res.json({ issueId: req.actor.planningIssueId });
+    });
+    const path = `/api/issues/${issueId}/interactions`;
+    const bearer = `Bearer ${token}`;
+    const valid = { kind: "request_confirmation", payload: { implementationHandoff: { assigneeAgentId: agentId } } };
+    await request(app).post(path).set("Authorization", bearer).send(valid).expect(200, { issueId });
+    await request(app).post(path).set("Authorization", bearer).send({ kind: "ask_user_questions" }).expect(403);
+    await request(app).post(`/api/issues/${randomUUID()}/interactions`).set("Authorization", bearer).send(valid).expect(403);
+    await request(app).patch(path).set("Authorization", bearer).send(valid).expect(403);
+  });
+
   it("rejects mismatched run headers for agent JWTs and audits the spoof attempt", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

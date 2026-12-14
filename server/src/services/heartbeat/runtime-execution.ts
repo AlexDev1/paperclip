@@ -1,3 +1,4 @@
+import { hasCommunicationExecutionAuthority } from "../../modules/communication/index.js";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
@@ -292,11 +293,22 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       });
       return { dispatched: false };
     }
+    const communicationAuthority = context.paperclipCommunicationAuthority as Parameters<typeof hasCommunicationExecutionAuthority>[1] | undefined;
+    if (context.paperclipCommunicationExecution === "implementation" &&
+      (!communicationAuthority || !(await hasCommunicationExecutionAuthority(db, communicationAuthority)))) {
+      await input.services.cancelRunInternal(run.id, "The approved communication plan is no longer current.", {
+        errorCode: "communication_plan_changed", suppressImmediateRecovery: true,
+      });
+      return { dispatched: false };
+    }
     const providerDispatch = AsyncLocalStorage.bind(dispatch);
     return measureRunPhase("execution.dispatch_admission", () => dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch));
   };
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterMeta } = input.output;
   const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
+  if (context.paperclipCommunicationExecution === "planning_readonly" && (!issueRef || nativeRuntimeResolution.kind !== "legacy")) {
+    throw new Error("Communication planning requires a direct local Codex CLI run");
+  }
   const localAgentJwtScope =
     issueRef?.workMode === "skill_test"
       ? { kind: "skill_test" as const, issueId: issueRef.id }
@@ -311,6 +323,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           run.id,
           run.responsibleUserId,
           localAgentJwtScope,
+          undefined,
+          context.paperclipCommunicationExecution === "planning_readonly" ? issueRef?.id : undefined,
         )
       : null;
   if (

@@ -47,7 +47,7 @@ export const workContracts = pgTable("work_contracts", {
   planRevisionId: uuid("plan_revision_id").references(() => documentRevisions.id, { onDelete: "set null" }),
   handoffInteractionId: uuid("handoff_interaction_id").references(() => issueThreadInteractions.id, { onDelete: "set null" }),
   body: jsonb("body").$type<WorkContractV1>().notNull(),
-  decision: jsonb("decision").$type<ReturnType<typeof decideCommunication>>().notNull(),
+  decision: jsonb("decision").$type<ReturnType<typeof decideCommunication> & { effectivePolicyRevision?: string; assessedBy?: "user" | "agent" }>().notNull(),
   contentHash: text("content_hash").notNull(),
   idempotencyKey: text("idempotency_key"),
   authorRunId: uuid("author_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),

@@ -2850,6 +2850,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   managedAiHome?: string;
   managedInstructions?: { entryFile: string; contentHash: string | null } | null;
   retainManagedInstructionPaths?: boolean;
+  communication?: unknown;
   agentRuntimeConfig: unknown;
   issueOverrides: unknown;
   workspaceConfig: unknown;
@@ -2896,7 +2897,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     adapterType: input.adapterType,
     effectiveAdapterConfig,
     agentRuntimeConfig: input.agentRuntimeConfig,
-    instructions,
+    instructions: input.communication === undefined ? instructions : { ...instructions, communication: input.communication },
     issueOverrides: input.issueOverrides,
     workspaceConfig: input.workspaceConfig,
     environment: input.environment,

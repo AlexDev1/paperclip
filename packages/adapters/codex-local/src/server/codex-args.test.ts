@@ -3,6 +3,16 @@ import { buildCodexExecArgs } from "./codex-args.js";
 import { resolveCodexLocalCliPolicy } from "../index.js";
 
 describe("buildCodexExecArgs", () => {
+  it("uses only the read-only planning policy regardless of saved execution settings", () => {
+    expect(buildCodexExecArgs({
+      dangerouslyBypassApprovalsAndSandbox: true,
+      extraArgs: ["--profile", "work"],
+      search: true,
+    }, { planningReadonly: true, resumeSessionId: "old-session" }).args).toEqual([
+      "exec", "--json", "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"', "-",
+    ]);
+  });
+
   it.each([
     { config: { extraArgs: ["--sandbox", "read-only"] }, bypass: false, args: ["exec", "--json", "--sandbox", "read-only", "-"] },
     { config: { args: ["-c", "approval_policy=on-request"] }, bypass: false, args: ["exec", "--json", "-c", 'sandbox_mode="workspace-write"', "-c", "sandbox_workspace_write.network_access=true", "-c", "approval_policy=on-request", "-"] },

@@ -1,3 +1,4 @@
+import { linkCommunicationHandoff } from "../modules/communication/index.js";
 import { randomUUID } from "node:crypto";
 import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
@@ -5835,6 +5836,13 @@ export function issueThreadInteractionService(
             })
             .returning();
 
+          if (implementationHandoff && row.sourceRunId) {
+            const plan = readAcceptedPlanConfirmationTarget(row.payload, issue.id);
+            if (plan?.revisionId) await linkCommunicationHandoff(tx as unknown as Db, {
+              companyId: issue.companyId, issueId: issue.id, planRevisionId: plan.revisionId,
+              sourceRunId: row.sourceRunId, interactionId: row.id,
+            });
+          }
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
           if (row.addresseeAgentId || row.addresseeUserId) {
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
