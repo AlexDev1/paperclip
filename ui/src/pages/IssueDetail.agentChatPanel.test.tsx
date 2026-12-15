@@ -634,6 +634,11 @@ describe("AgentChat desktop side panel toggle", () => {
         : []);
       expect(syntheticSegments).toEqual([]);
 
+      const nonCancelTopLevelRunIds = journal.filter((exchange) => !(exchange.method === "POST" && exchange.path === cancelPath)
+        && typeof exchange.body === "object" && exchange.body !== null && !Array.isArray(exchange.body)
+        && "id" in exchange.body && exchange.body.id === runId);
+      expect(nonCancelTopLevelRunIds).toEqual([]);
+
       const issueLiveRuns = journal.filter((exchange) => /^\/api\/issues\/[^/]+\/live-runs$/.test(exchange.path));
       expect(issueLiveRuns.every((exchange) => exchange.method === "GET" && exchange.path === liveRunsPath)).toBe(true);
       const issuedRunResponses = journal.filter((exchange) => hasRunId(exchange.body) && exchange.path !== cancelPath);
@@ -660,6 +665,15 @@ describe("AgentChat desktop side panel toggle", () => {
     const rejectControlProbe = (name: string, probe: ApiExchange) => {
       expect(() => assertDraftStopProtocol([...exchanges, probe]), name).toThrow();
     };
+    rejectControlProbe("reject an early top-level active-run object with the target ID despite later valid GET and cancel", {
+      requestIndex: savedComment.responseIndex! - 2,
+      responseIndex: savedComment.responseIndex! - 1,
+      method: "GET",
+      path: `/api/issues/${CHAT_ISSUE.id}/active-run`,
+      rawPath: `/api/issues/${CHAT_ISSUE.id}/active-run`,
+      status: 200,
+      body: { id: runId },
+    });
     rejectControlProbe("reject an early GET that returns the run, despite later valid GET and cancel", {
       requestIndex: savedComment.responseIndex! - 2,
       responseIndex: savedComment.responseIndex! - 1,
@@ -678,9 +692,24 @@ describe("AgentChat desktop side panel toggle", () => {
       status: 200,
       body: [{ id: runId }],
     });
-    expect(() => assertDraftStopProtocol(exchanges.map((exchange) => exchange === runResponse
+    const twoGetJournal = exchanges.map((exchange) => ({
+      ...exchange,
+      requestIndex: exchange.requestIndex * 3,
+      responseIndex: exchange.responseIndex === undefined ? undefined : exchange.responseIndex * 3,
+    }));
+    twoGetJournal.push({
+      ...runResponse,
+      requestIndex: runResponse.responseIndex! * 3 + 1,
+      responseIndex: runResponse.responseIndex! * 3 + 2,
+    });
+    assertDraftStopProtocol(twoGetJournal);
+    const issuingGets = twoGetJournal.filter((exchange) => exchange.method === "GET"
+      && exchange.path === liveRunsPath && hasRunId(exchange.body));
+    expect(issuingGets).toHaveLength(2);
+    expect(() => assertDraftStopProtocol(twoGetJournal.map((exchange) => exchange.method === "GET"
+      && exchange.path === liveRunsPath && hasRunId(exchange.body)
       ? { ...exchange, body: [{ id: "run-other", note: runId }] }
-      : exchange)), "reject run ID found only in an unrelated field").toThrow();
+      : exchange)), "reject when every issuing GET puts the target only in an unrelated field").toThrow();
     rejectControlProbe("reject a raw synthetic ID for another agent", {
       requestIndex: runResponse.requestIndex - 2,
       method: "GET",
