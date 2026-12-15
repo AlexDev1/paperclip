@@ -167,6 +167,70 @@ pnpm build
 `node scripts/typecheck-low-memory.mjs` instead of `pnpm -r typecheck`. See
 "Typecheck memory" in `doc/test-infrastructure.md`.
 
+### Как проверить Paperclip CI через API
+
+Откройте PR из ветки `AlexDev1/paperclip` и переведите его из Draft в Ready for review.
+Служба опрашивает GitHub примерно раз в минуту. Новый коммит в ветке PR или в целевой ветке запускает новую проверку.
+
+Нужны `gh`, `glab`, `jq`, подключение к внутренней сети или VPN и личный доступ к закрытому проекту Paperclip в GitLab.
+Получите у оператора значения `PC_GITLAB_HOST` (имя узла), `PC_GITLAB_PROJECT_PATH` (путь с группой), `PC_GITLAB_PROJECT_ID` (числовой ID проекта) и `PC_GITLAB_RUNNER_ID` (ID выделенного раннера). Экспортируйте эти переменные в текущей оболочке.
+Если оператор уже подготовил ваш локальный файл `~/.config/paperclip/ci.env`, проверьте его содержимое и выполните `source ~/.config/paperclip/ci.env`. Не добавляйте этот файл в Git.
+Если ещё не вошли, авторизуйтесь под своей учётной записью. Для чтения API GitLab используйте личный токен с правом `read_api`.
+Вводите токен только в запросе `glab`. Не отправляйте его в чат.
+
+```bash
+gh auth login --hostname github.com
+glab auth login --hostname "$PC_GITLAB_HOST"
+```
+
+В Bash или Zsh замените `5` на номер PR и выполните весь блок.
+Он только читает данные. Номер запуска берётся из статуса текущего коммита PR.
+
+```bash
+(
+set -eo pipefail
+: "${PC_GITLAB_HOST:?}" "${PC_GITLAB_PROJECT_ID:?}" "${PC_GITLAB_RUNNER_ID:?}"
+PR=5
+REPO=AlexDev1/paperclip
+PULL=$(gh api --hostname github.com "repos/$REPO/pulls/$PR")
+HEAD_SHA=$(jq -er '.head.sha' <<<"$PULL")
+BASE_SHA=$(jq -er '.base.sha' <<<"$PULL")
+jq '{state,draft,head:.head.sha,base:.base.sha,branch:.base.ref}' <<<"$PULL"
+STATUS=$(gh api --hostname github.com "repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100" |
+  jq --arg ctx "GitLab CI / Paperclip PR #$PR" 'first(.[] | select(.context==$ctx and .creator.login=="AlexDev1") | {state,description,updated_at}) // {}')
+jq . <<<"$STATUS"
+PIPE=$(jq -er --arg base "${BASE_SHA:0:8}" '
+  select(.state=="success" or .state=="failure") |
+  .description | capture("base "+$base+" · GitLab #(?<id>[0-9]+)$").id' <<<"$STATUS") ||
+  { echo "Нет результата для текущих ревизий. Проверьте статус и повторите запрос позже."; exit 2; }
+read_paperclip_gitlab() {
+  glab api --hostname "$PC_GITLAB_HOST" --method GET "projects/$PC_GITLAB_PROJECT_ID/$1"
+}
+glab api --hostname "$PC_GITLAB_HOST" --method GET "projects/$PC_GITLAB_PROJECT_ID" |
+  jq -e --arg path "${PC_GITLAB_PROJECT_PATH:?}" '.path_with_namespace == $path' >/dev/null
+RUN=$(read_paperclip_gitlab "pipelines/$PIPE")
+jq '{id,status,ref,sha,web_url}' <<<"$RUN"
+CONFIG_SHA=$(jq -er '.sha' <<<"$RUN")
+read_paperclip_gitlab "repository/files/.gitlab-ci.yml/raw?ref=$CONFIG_SHA" |
+  grep -E '^  (PC_PR|PC_HEAD|PC_BASE|PC_MODE|PR_SHA|DEVELOP_SHA):'
+read_paperclip_gitlab "pipelines/$PIPE/jobs?per_page=100&include_retried=false" |
+  jq -r 'sort_by(.name)[] | [.id,.name,.status,.runner.id,.web_url] | @tsv'
+)
+```
+
+Перед слиянием повторите запрос и сверьте вывод. Код завершения команды показывает, удалось ли получить данные.
+Результат CI проверяйте по всем трём условиям.
+
+1. Во втором блоке JSON поле `state` у статуса GitHub равно `success`. В ответе GitLab поле `status` пайплайна тоже равно `success`. В первом блоке `state` описывает сам PR.
+2. GitLab `sha` указывает на конфигурацию CI. В ней `PC_PR` совпадает с номером PR, `PC_HEAD` и `PC_BASE` полностью совпадают с `head` и `base` из GitHub. Нужен `PC_MODE full`. Режим `probe` проверяет только связь и контракты.
+3. На раннере с ID `$PC_GITLAB_RUNNER_ID` прошли `contracts`, `focused`, `typecheck`, `build`, `tests` и `report-success`. У каждого статус `success`. Пропуск `report-failure` при успехе ожидаем.
+
+В первом запуске для PR №5 поля назывались `PR_SHA` и `DEVELOP_SHA`, а задание `focused` называлось `communication`. Следующий запуск был `probe`.
+
+При `pending` или пустом статусе повторите запрос через минуту. При `failure` откройте `web_url` упавшего задания.
+Исправление отправьте обычным push в ветку PR. При `error`, ошибке API или несовпадении ревизий проверка не подтверждена.
+Передайте оператору номер PR, `head`, `base` и доступные ID запуска и задания. Не публикуйте внутренние логи в публичном PR.
+
 ### Maps and Storybook
 
 The [feature map](maps/feature-map/README.md) and the sibling
