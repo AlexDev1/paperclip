@@ -107,6 +107,7 @@ const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
   coordinator: false,
   liveRuns: [] as Array<Record<string, unknown>>,
+  liveRunsAfterCommentSave: null as Array<Record<string, unknown>> | null,
   cancelledRunIds: [] as string[],
   postCommentDelay: null as (() => Promise<void>) | null,
 }));
@@ -233,6 +234,10 @@ function installMockFetch() {
     if (method === "POST" && /^\/api\/issues\/[^/]+\/comments$/.test(pathname)) {
       const parsed = typeof init?.body === "string" ? JSON.parse(init.body) as { body?: string; clientRequestId?: string } : {};
       if (testState.postCommentDelay) await testState.postCommentDelay();
+      if (testState.liveRunsAfterCommentSave) {
+        testState.liveRuns = testState.liveRunsAfterCommentSave;
+        testState.liveRunsAfterCommentSave = null;
+      }
       return json({
         id: "33333333-3333-4333-8333-333333333333",
         companyId: COMPANY_ID,
@@ -338,6 +343,7 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.issue = BASE_ISSUE;
     testState.coordinator = false;
     testState.liveRuns = [];
+    testState.liveRunsAfterCommentSave = null;
     testState.cancelledRunIds = [];
     testState.postCommentDelay = null;
     localStorage.clear();
@@ -523,11 +529,38 @@ describe("AgentChat desktop side panel toggle", () => {
     let releaseCommentPost!: () => void;
     testState.issue = CHAT_ISSUE;
     testState.postCommentDelay = () => new Promise<void>((resolve) => { releaseCommentPost = resolve; });
-    const requestedUrls: string[] = [];
+    testState.liveRunsAfterCommentSave = [{
+      id: "run-draft-booting-1",
+      status: "queued",
+      runtimeMode: "legacy",
+      invocationSource: "assignment",
+      triggerDetail: null,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-04T15:00:00Z",
+      agentId: AGENT.id,
+      agentName: AGENT.name,
+      adapterType: AGENT.adapterType,
+    }];
+    const events: Array<{ kind: "request" | "response"; method: string; path: string; rawPath: string; status?: number; body?: unknown }> = [];
+    const apiPaths: Array<{ path: string; rawPath: string }> = [];
     const wrappedFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requestedUrls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-      return wrappedFetch(input, init);
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      const rawPath = new URL(rawUrl, "http://localhost").pathname;
+      const path = decodeURIComponent(rawPath);
+      if (path.startsWith("/api/")) apiPaths.push({ path, rawPath });
+      const tracked = /^\/api\/issues\/[^/]+\/(comments|live-runs)$/.test(path)
+        || /^\/api\/heartbeat-runs\/[^/]+\/cancel$/.test(path);
+      if (tracked) events.push({ kind: "request", method, path, rawPath });
+      const response = await wrappedFetch(input, init);
+      if (tracked) {
+        let body: unknown;
+        try { body = await response.clone().json(); } catch { body = undefined; }
+        events.push({ kind: "response", method, path, rawPath, status: response.status, body });
+      }
+      return response;
     }) as typeof fetch;
 
     // Render an unsaved draft conversation (issue=null => agentChatDraft with id="chat:<agentId>").
@@ -550,23 +583,35 @@ describe("AgentChat desktop side panel toggle", () => {
     await act(async () => {
       stop!.click();
     });
-    testState.liveRuns = [{
-      id: "run-draft-booting-1",
-      status: "queued",
-      runtimeMode: "legacy",
-      invocationSource: "assignment",
-      triggerDetail: null,
-      startedAt: null,
-      finishedAt: null,
-      createdAt: "2026-12-04T15:00:00Z",
-      agentId: AGENT.id,
-      agentName: AGENT.name,
-      adapterType: AGENT.adapterType,
-    }];
+    expect(events.filter((event) => event.kind === "request" && event.path.endsWith("/cancel"))).toEqual([]);
     await act(async () => { releaseCommentPost(); });
     await flush();
     expect(testState.cancelledRunIds).toEqual(["run-draft-booting-1"]);
-    expect(requestedUrls.some((url) => url.includes(`/api/issues/${CHAT_ISSUE.id}/live-runs`))).toBe(true);
-    expect(requestedUrls.some((url) => url.includes("/api/issues/chat:"))).toBe(false);
+    expect(events.filter((event) => /\/api\/issues\/[^/]+\/live-runs$/.test(event.path))
+      .every((event) => event.path === `/api/issues/${CHAT_ISSUE.id}/live-runs`)).toBe(true);
+    expect(apiPaths.some(({ path }) => path.includes(`chat:${AGENT.id}`))).toBe(false);
+    expect(apiPaths.some(({ rawPath }) => rawPath.includes(`chat:${AGENT.id}`) || rawPath.includes(`chat%3A${AGENT.id}`))).toBe(false);
+
+    const cancelRequests = events.filter((event) => event.kind === "request" && event.path.endsWith("/cancel"));
+    expect(cancelRequests).toHaveLength(1);
+    expect(cancelRequests[0]).toMatchObject({ method: "POST", path: "/api/heartbeat-runs/run-draft-booting-1/cancel" });
+    const commentPath = `/api/issues/${CHAT_ISSUE.id}/comments`;
+    const liveRunsPath = `/api/issues/${CHAT_ISSUE.id}/live-runs`;
+    const cancelPath = "/api/heartbeat-runs/run-draft-booting-1/cancel";
+    const commentSavedIndex = events.findIndex((event) => event.kind === "response" && event.method === "POST" && event.path === commentPath && event.status === 200);
+    expect(commentSavedIndex).toBeGreaterThanOrEqual(0);
+    expect(events[commentSavedIndex]).toMatchObject({ body: expect.objectContaining({ issueId: CHAT_ISSUE.id }) });
+    const nextLiveRunsRequestIndex = events.findIndex((event, index) => index > commentSavedIndex && event.kind === "request" && event.method === "GET" && event.path === liveRunsPath);
+    expect(nextLiveRunsRequestIndex).toBeGreaterThan(commentSavedIndex);
+    const discoveredRunIndex = events.findIndex((event, index) => index > nextLiveRunsRequestIndex && event.kind === "response" && event.method === "GET" && event.path === liveRunsPath
+      && Array.isArray(event.body) && event.body.some((run) => (run as { id?: string }).id === "run-draft-booting-1"));
+    expect(discoveredRunIndex).toBeGreaterThan(nextLiveRunsRequestIndex);
+    const cancelRequestIndex = events.findIndex((event) => event.kind === "request" && event.path === cancelPath);
+    expect(cancelRequestIndex).toBeGreaterThan(discoveredRunIndex);
+    expect(events.find((event) => event.kind === "response" && event.path === cancelPath)).toMatchObject({
+      method: "POST",
+      status: 200,
+      body: { id: "run-draft-booting-1", status: "cancelled" },
+    });
   });
 });
