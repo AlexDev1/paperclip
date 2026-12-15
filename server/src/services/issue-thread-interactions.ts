@@ -81,6 +81,7 @@ import type {
   IssueThreadInteractionKind,
   IssueThreadInteractionResolverPolicy,
   IssueThreadInteractionResolverPolicyProvenance,
+  PaperclipQuestionSetPayload,
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
   RequestConfirmationTarget,
@@ -110,6 +111,8 @@ import type {
 import {
   acceptIssueThreadInteractionSchema,
   askUserQuestionsPayloadSchema,
+  paperclipQuestionSetPayloadSchema,
+  questionSetToAskUserQuestionsPayload,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   onboardingWelcomeQuestionPayload,
   askUserQuestionsResultSchema,
@@ -811,6 +814,60 @@ function hydrateInteractionForIssue(
         }
       : row,
   );
+}
+
+/**
+ * Adapt only the confirmed pre-questionSet text-question storage shape for the
+ * issue collection reader. Keep the stored payload untouched and let the
+ * ordinary strict askUserQuestions schema validate the returned copy.
+ */
+function adaptStoredLegacyTextQuestionsForList(row: IssueThreadInteractionRow): IssueThreadInteractionRow {
+  if (row.kind !== "ask_user_questions" || !row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
+    return row;
+  }
+  const payload = row.payload as unknown as Record<string, unknown>;
+  if (payload.version !== 1 || !Array.isArray(payload.questions)) return row;
+
+  let changed = false;
+  const questions = payload.questions.map((candidate) => {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return candidate;
+    const question = candidate as Record<string, unknown>;
+    if (question.selectionMode !== "single" || !Array.isArray(question.options) || question.options.length !== 0) {
+      return candidate;
+    }
+
+    let canonicalQuestionSet: PaperclipQuestionSetPayload | undefined;
+    let canonicalTextQuestion: PaperclipQuestionSetPayload["questions"][number] | undefined;
+    if (payload.questionSet === undefined) {
+      if (question.allowOther !== true || typeof question.id !== "string" || typeof question.prompt !== "string") return candidate;
+    } else {
+      const canonical = paperclipQuestionSetPayloadSchema.safeParse(payload.questionSet);
+      if (!canonical.success) return candidate;
+      canonicalQuestionSet = canonical.data;
+      canonicalTextQuestion = canonicalQuestionSet.questions.find((item) => item.id === question.id && item.answerMode === "text");
+      if (!canonicalTextQuestion || canonicalTextQuestion.answerMode !== "text") return candidate;
+    }
+
+    changed = true;
+    const textQuestionSet: PaperclipQuestionSetPayload = canonicalQuestionSet
+      ? { ...canonicalQuestionSet, questions: [canonicalTextQuestion!] }
+      : {
+          schema: "paperclip.question_set.v1",
+          questions: [{
+            id: question.id as string,
+            prompt: question.prompt as string,
+            required: question.required === true,
+            answerMode: "text",
+          }],
+        };
+    const freeTextOption = questionSetToAskUserQuestionsPayload(textQuestionSet).questions[0]!.options[0]!;
+    return {
+      ...question,
+      options: [freeTextOption],
+    };
+  });
+
+  return changed ? { ...row, payload: { ...payload, questions } as IssueThreadInteractionRow["payload"] } : row;
 }
 
 function hydrateInteraction(
@@ -5007,7 +5064,7 @@ export function issueThreadInteractionService(
 
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
-        .map((row) => hydrateInteractionForIssue(row, issue));
+        .map((row) => hydrateInteractionForIssue(adaptStoredLegacyTextQuestionsForList(row), issue));
       return withAcceptanceReadiness(interactions, issue);
     },
 
