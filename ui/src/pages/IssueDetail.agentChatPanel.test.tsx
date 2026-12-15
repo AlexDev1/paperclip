@@ -237,13 +237,6 @@ function installMockFetch() {
       const parsed = typeof init?.body === "string" ? JSON.parse(init.body) as { body?: string; clientRequestId?: string } : {};
       if (testState.postCommentDelay) await testState.postCommentDelay();
       const issueId = pathname.split("/")[3]!;
-      if (!testState.requireSavedIssueForLiveRuns) {
-        testState.savedIssueId = issueId;
-        if (testState.liveRunsAfterCommentSave) {
-          testState.liveRuns = testState.liveRunsAfterCommentSave;
-          testState.liveRunsAfterCommentSave = null;
-        }
-      }
       return json({
         id: "33333333-3333-4333-8333-333333333333",
         companyId: COMPANY_ID,
@@ -573,7 +566,7 @@ describe("AgentChat desktop side panel toggle", () => {
       const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
       const rawPath = new URL(rawUrl, "http://localhost").pathname;
       const path = decodeURIComponent(rawPath);
-      const exchange = path.startsWith("/api/")
+      const exchange: ApiExchange | null = path.startsWith("/api/")
         ? { requestIndex: sequence++, method, path, rawPath }
         : null;
       if (exchange) exchanges.push(exchange);
@@ -626,9 +619,8 @@ describe("AgentChat desktop side panel toggle", () => {
     const liveRunsPath = `/api/issues/${CHAT_ISSUE.id}/live-runs`;
     const cancelPath = "/api/heartbeat-runs/run-draft-booting-1/cancel";
     const runId = "run-draft-booting-1";
-    const hasRunId = (value: unknown): boolean => value === runId
-      || (Array.isArray(value) && value.some(hasRunId))
-      || (typeof value === "object" && value !== null && Object.values(value).some(hasRunId));
+    const hasRunId = (body: unknown): boolean => Array.isArray(body)
+      && body.some((run) => typeof run === "object" && run !== null && "id" in run && run.id === runId);
     const assertDraftStopProtocol = (journal: ApiExchange[]) => {
       const commentSave = journal.find((exchange) => exchange.method === "POST" && exchange.path === commentPath
         && exchange.status !== undefined && exchange.status >= 200 && exchange.status < 300
@@ -686,6 +678,9 @@ describe("AgentChat desktop side panel toggle", () => {
       status: 200,
       body: [{ id: runId }],
     });
+    expect(() => assertDraftStopProtocol(exchanges.map((exchange) => exchange === runResponse
+      ? { ...exchange, body: [{ id: "run-other", note: runId }] }
+      : exchange)), "reject run ID found only in an unrelated field").toThrow();
     rejectControlProbe("reject a raw synthetic ID for another agent", {
       requestIndex: runResponse.requestIndex - 2,
       method: "GET",
@@ -712,13 +707,9 @@ describe("AgentChat desktop side panel toggle", () => {
       status: 200,
       body: { id: runId, status: "cancelled" },
     });
-    rejectControlProbe("reject cancellation of another run", {
-      requestIndex: exchanges.find((exchange) => exchange.path === cancelPath)!.requestIndex,
-      method: "POST",
-      path: "/api/heartbeat-runs/run-other/cancel",
-      rawPath: "/api/heartbeat-runs/run-other/cancel",
-      status: 200,
-      body: { id: "run-other", status: "cancelled" },
-    });
+    const successfulCancel = exchanges.find((exchange) => exchange.path === cancelPath)!;
+    expect(() => assertDraftStopProtocol(exchanges.map((exchange) => exchange === successfulCancel
+      ? { ...exchange, path: "/api/heartbeat-runs/run-other/cancel", rawPath: "/api/heartbeat-runs/run-other/cancel", body: { id: "run-other", status: "cancelled" } }
+      : exchange)), "reject cancellation of another run").toThrow();
   });
 });
