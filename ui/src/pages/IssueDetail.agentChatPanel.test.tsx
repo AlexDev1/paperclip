@@ -272,6 +272,9 @@ function installMockFetch() {
         sentryDsn: null,
       });
     }
+    if (pathname === "/api/health") {
+      return json({ status: "ok", deploymentMode: "local_trusted" });
+    }
     if (pathname === "/api/instance/settings/experimental") {
       return json({ enableStreamlinedUi: true, enableAgentChat: true });
     }
