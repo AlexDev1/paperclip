@@ -695,7 +695,11 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
         expect(initial).toHaveLength(5);
         expect(new Set(initial.map(row => row.companyId)).size).toBe(2);
         await vi.waitFor(async () => {
-          await vi.advanceTimersByTimeAsync(1000);
+          // Advance only to the next batch. Polling during database work must
+          // not push the original endpoints into their next recovery scan.
+          const next = coordinator.nextWakeAt();
+          const now = Date.now();
+          if (next !== null && next <= now + 1000) await vi.advanceTimersByTimeAsync(Math.max(0, next - now));
           expect(await windows()).toHaveLength(106);
         }, { timeout: 10_000 });
         expect(first.requests).toEqual([]); expect(second.requests).toEqual([]); expect(errors).toEqual([]);
