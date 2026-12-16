@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -142,7 +142,7 @@ describe("Runner image identity", () => {
       const link = path.join(root, "packages/paperclip-runner/current");
       symlinkSync("src", link);
       const before = digestOf(root);
-      rmSync(link);
+      unlinkSync(link);
       symlinkSync("../../server/src", link);
       const after = digestOf(root);
       expect(after).not.toBe(before);
