@@ -132,14 +132,17 @@ test("keeps screenshots and legacy answers attached to their question across Tas
     await expect(page.getByRole("img", { name: "evidence.png" })).toBeVisible();
 
     await inbox.goto(`/${fixture.company.issuePrefix}/decisions`);
-    await inbox.getByText("Attachment confirmation", { exact: true }).click();
-    await expect(draft(inbox)).toContainText("Keep this context");
-    await expect(inbox.getByRole("img", { name: "evidence.png" })).toBeVisible();
-    await inbox.getByRole("button", { name: "Next", exact: true }).click();
-    await expect(inbox.getByRole("radio", { name: "Other", exact: true })).toHaveCount(0);
-    await expect(inbox.getByRole("img", { name: "evidence.png" })).toHaveCount(0);
-    await inbox.getByRole("radio", { name: "Keep the result" }).click();
-    await inbox.getByRole("button", { name: "Submit answers", exact: true }).click();
+    const card = inbox.getByRole("article").filter({
+      has: inbox.getByRole("heading", { name: "Attachment confirmation", exact: true }),
+    });
+    await expect(card.getByTestId("question-text-answer-composer").locator("[contenteditable=true]"))
+      .toContainText("Keep this context");
+    await expect(card.getByRole("img", { name: "evidence.png" })).toBeVisible();
+    await card.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(card.getByRole("radio", { name: "Other", exact: true })).toHaveCount(0);
+    await expect(card.getByRole("img", { name: "evidence.png" })).toHaveCount(0);
+    await card.getByRole("radio", { name: "Keep the result" }).click();
+    await card.getByRole("button", { name: "Submit answers", exact: true }).click();
 
     await expect.poll(async () => {
       const interactions = await request.get(questionPath(first.id)).then(json);
@@ -148,11 +151,12 @@ test("keeps screenshots and legacy answers attached to their question across Tas
     const interactions = await request.get(questionPath(first.id)).then(json);
     const receipt = interactions.find((item: { id: string }) => item.id === firstQuestion.id);
     expect(receipt.result.answers).toEqual(expect.arrayContaining([
-      expect.objectContaining({ questionId: "notes", text: expect.stringMatching(/Keep this context[\s\S]*evidence\.png.*\/api\/attachments\//) }),
+      expect.objectContaining({ questionId: "notes", otherText: expect.stringMatching(/Keep this context[\s\S]*evidence\.png.*\/api\/attachments\//) }),
       expect.objectContaining({ questionId: "decision", optionIds: ["keep"] }),
     ]));
     expect(JSON.stringify(receipt.result)).not.toContain("discard.png");
-    const resultImage = page.getByRole("img", { name: "evidence.png" });
+    await expect(draft(page)).toHaveCount(0);
+    const resultImage = page.getByRole("img", { name: "evidence.png" }).last();
     await expect(resultImage).toBeVisible();
     const resultSrc = await resultImage.getAttribute("src");
     expect(resultSrc).toMatch(/\/api\/attachments\/[0-9a-f-]+\/content/);

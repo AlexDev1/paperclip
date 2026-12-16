@@ -1225,7 +1225,11 @@ function AskUserQuestionsCard({
   ) => Promise<void> | void;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  const legacyKey = !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
+  const useSharedForm = Boolean(interaction.payload.questionSet) || isOnboardingWelcomeChoice(interaction)
+    || interaction.payload.questions.some(question =>
+      question.selectionMode === "single" && question.options.length === 1 && question.options[0]?.freeText === true,
+    );
+  const legacyKey = !useSharedForm && interaction.status === "pending" ? draftKey : undefined;
   const { draft, latestDraft, update } = useQuestionDraft(legacyKey, questionView, interaction.payload.questions.length, () => ({
     page: 0,
     answers: Object.fromEntries((interaction.result?.answers ?? []).map(answer => [answer.questionId, {
@@ -1386,7 +1390,7 @@ function AskUserQuestionsCard({
         <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, questionSet?.description, ...questions.flatMap(entry => [entry.prompt, entry.helpText])])} />
       </div> : null}
 
-      {interaction.status === "pending" && (interaction.payload.questionSet || isOnboardingWelcomeChoice(interaction)) ? (
+      {interaction.status === "pending" && useSharedForm ? (
         <InteractionQuestionForm
           interaction={interaction}
           footerSlot={footerSlot}

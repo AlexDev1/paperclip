@@ -257,12 +257,25 @@ function QuestionFormForRequest({
         .map(([id]) => [id, true])),
     }),
   );
-  const { page, answers, customActive } = restoreInlineTaskDraft(sharedDraft.draft, inlineTextOption);
+  function restoreDraft(saved: QuestionDraft): QuestionDraft {
+    const draft = restoreInlineTaskDraft(saved, inlineTextOption);
+    let answers = draft.answers;
+    for (const question of questionSet.questions) {
+      const answer = answers[question.id];
+      // The original Inbox form stored a legacy text-only option as customText.
+      if (question.answerMode === "text" && answer?.text === undefined && answer?.customText !== undefined) {
+        answers = { ...answers, [question.id]: { text: answer.customText } };
+      }
+    }
+    return answers === draft.answers ? draft : { ...draft, answers };
+  }
+
+  const { page, answers, customActive } = restoreDraft(sharedDraft.draft);
   function latestDraft() {
-    return restoreInlineTaskDraft(sharedDraft.latestDraft(), inlineTextOption);
+    return restoreDraft(sharedDraft.latestDraft());
   }
   function update(change: (draft: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
-    return sharedDraft.update(current => change(restoreInlineTaskDraft(current, inlineTextOption)), isAnswerEdit);
+    return sharedDraft.update(current => change(restoreDraft(current)), isAnswerEdit);
   }
 
   function setPage(page: number) {
