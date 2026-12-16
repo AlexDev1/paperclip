@@ -43,7 +43,7 @@ async function createSiblingDatabase(connectionString: string, databaseName: str
     throw new Error(`Expected a new sibling test database, but ${databaseName} already exists`);
   }
   cleanups.push(async () => {
-    const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+    const admin = postgresConnection.connectPostgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
     try {
       try {
         await closeRegisteredClients(targetConnectionString, { scope: "database" });
