@@ -16,7 +16,7 @@ async function api(path, method = "GET", data, headers = {}) {
 
 const issues = await api(`/companies/${companyId}/issues`);
 const root = issues.find((issue) => issue.id === rootId);
-const child = issues.find((issue) => issue.parentId === rootId);
+const child = issues.find((issue) => issue.parentId === rootId && issue.status !== "done");
 const childInteractions = role === "Lead" && child ? await api(`/issues/${child.id}/interactions`) : [];
 const addressed = childInteractions.some((entry) => entry.status === "pending" && entry.addresseeAgentId === agentId);
 const task = child && (child.assigneeAgentId === agentId || addressed) ? child : root;
