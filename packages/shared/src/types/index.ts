@@ -24,6 +24,7 @@ export type {
   Company,
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
+  CompanyEmergencyStopStatus,
 } from "./company.js";
 export type {
   GenerateSummarySlotRequest,

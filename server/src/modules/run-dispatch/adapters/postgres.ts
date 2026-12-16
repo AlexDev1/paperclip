@@ -1,3 +1,4 @@
+import { admitRunAttemptInTransaction } from "../../../services/budget-run-attempts.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -269,6 +270,11 @@ export function createPostgresRunDispatchAdapter(
         : readNonEmptyString(parseObject(hint.contextSnapshot).issueId);
 
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
+        if (mode === "ownership") {
+          // Hold the same company row as Stop before taking issue/run ownership.
+          // The final provider callback starts under this shared fence.
+          await lockBudgetAdmissionControls(typedTx, input.companyId);
+        }
         if (mode === "accounting") {
           await lockBudgetAdmissionControls(typedTx, input.companyId, hint.projectId);
           await typedTx.select({ id: agents.id }).from(agents)
@@ -1534,6 +1540,12 @@ export function createPostgresRunDispatchAdapter(
       // Commit budget-owned hold/enforcement changes before the caller handles
       // denial. Throwing here would roll back the very stop intent we found.
       if (admissionBlockReason) return { dispatched: false as const, admissionBlockReason };
+      if (!stopRecovery) {
+        const [reservation] = await tx.select({ projectId: budgetReservations.projectId }).from(budgetReservations)
+          .where(and(eq(budgetReservations.companyId, run.companyId), eq(budgetReservations.id, input.reservationId)));
+        const attemptBlock = await admitRunAttemptInTransaction(tx, run, reservation?.projectId ?? null);
+        if (attemptBlock) return { dispatched: false as const, admissionBlockReason: attemptBlock };
+      }
 
       const priorDispatch = parseObject(parseObject(run.usageJson).budgetDispatch);
       const recoveryLeaseOwner = input.recoveryLeaseOwner ?? null;
@@ -1575,7 +1587,7 @@ export function createPostgresRunDispatchAdapter(
         || claim.admittedAt !== admission.claim.admittedAt || claim.handedOffAt)
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
 
-      const [scope] = await tx.select({ companyStatus: companies.status, agentStatus: agents.status,
+      const [scope] = await tx.select({ companyStatus: companies.status, stoppedAt: companies.stoppedAt, agentStatus: agents.status,
         lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
         projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
         .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
@@ -1587,7 +1599,7 @@ export function createPostgresRunDispatchAdapter(
         return { dispatched: false as const, admissionBlockReason: "Provider dispatch no longer owns a held budget reservation" };
       if (!stopRecovery && scope.projectId && !scope.currentProjectId)
         return { dispatched: false as const, admissionBlockReason: "Reserved project no longer exists" };
-      if (!stopRecovery && (scope.companyStatus !== "active" || scope.projectPausedAt || scope.lifecycleState !== "ready"
+      if (!stopRecovery && (scope.companyStatus !== "active" || scope.stoppedAt || scope.projectPausedAt || scope.lifecycleState !== "ready"
         || ["paused", "terminated", "pending_approval"].includes(scope.agentStatus)))
         return { dispatched: false as const, admissionBlockReason: "Execution scope is paused or no longer ready for work" };
 

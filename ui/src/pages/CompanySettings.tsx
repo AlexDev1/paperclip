@@ -36,6 +36,7 @@ import {
   ToggleField,
 } from "../components/agent-config-primitives";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
+import { CompanyEmergencyStop } from "../components/CompanyEmergencyStop";
 
 export function CompanySettings() {
   const {
@@ -462,6 +463,7 @@ export function CompanySettings() {
         <div className="text-xs font-medium text-destructive uppercase tracking-wide">
           Danger Zone
         </div>
+        <CompanyEmergencyStop key={selectedCompany.id} company={selectedCompany} />
         <div className="space-y-3 bg-destructive/5 px-4 py-4">
           <p className="text-sm text-muted-foreground">
             Archive this organization to hide it from the sidebar. This persists in

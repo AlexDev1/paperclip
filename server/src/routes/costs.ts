@@ -359,7 +359,10 @@ export function costRoutes(
       assertBoard(req);
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
-      const summary = await budgets.upsertPolicy(companyId, req.body, req.actor.userId ?? "board");
+      const summary = await budgets.upsertPolicy(companyId, {
+        ...req.body,
+        windowKind: req.body.windowKind ?? (req.body.metric === "attempted_runs" ? "rolling_24h" : "calendar_month_utc"),
+      }, req.actor.userId ?? "board");
       res.json(summary);
     },
   );

@@ -858,6 +858,7 @@ export {
 } from "./environment-custom-images.js";
 
 export type {
+  CompanyEmergencyStopStatus,
   Company,
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
@@ -2038,6 +2039,7 @@ export {
 export {
   createCompanySchema,
   interactionResolverGovernanceSchema,
+  companyEmergencyStopSchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
   feedbackTargetTypeSchema,

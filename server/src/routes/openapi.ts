@@ -5,6 +5,7 @@ import {
   channelPostInputSchema,
   createChannelInputSchema,
   createCompanySchemaInputSchema,
+  companyEmergencyStopSchema,
   KvLabelMutationSchema,
   OneLineAskSchema,
   OneLineConfirmSchema,
@@ -1472,6 +1473,12 @@ const BOARD_ONLY_PREFIXES = [
   "/api/instance/",
 ];
 
+const companyEmergencyStopOperations = [
+  ["get", "/api/companies/{companyId}/emergency-stop", "Check emergency stop and cleanup status", undefined],
+  ["post", "/api/companies/{companyId}/emergency-stop", "Stop company execution and cancel active and queued runs", companyEmergencyStopSchema],
+  ["post", "/api/companies/{companyId}/emergency-resume", "Clear the emergency stop after cleanup", undefined],
+] as const;
+
 const browserUseOperations = [
   ["get", "/api/issues/{issueId}/browsers", "List authorized task browsers", undefined],
   ["get", "/api/issues/{issueId}/browsers/{browserId}/viewer", "Get a private live browser viewer", undefined],
@@ -1560,6 +1567,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/observability",
   "DELETE /api/companies/{companyId}/observability",
   "POST /api/companies/{companyId}/observability/test",
+  ...companyEmergencyStopOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
@@ -2512,6 +2520,22 @@ registerCurrentRoute({
   query: mcpSkillFileQuerySchema,
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
+
+for (const [method, path, summary, body] of companyEmergencyStopOperations) {
+  registerCurrentRoute({
+    method, path, summary, body, tags: ["companies"],
+    responses: {
+      200: r.ok(z.object({
+        stoppedAt: z.string().nullable(),
+        stopReason: z.string().nullable(),
+        activeRunCount: z.number().int().nonnegative(),
+        cleanupPendingCount: z.number().int().nonnegative(),
+        canResume: z.boolean(),
+      })),
+      400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict,
+    },
+  });
+}
 
 for (const [method, path, summary, body] of browserUseOperations) {
   registerCurrentRoute({

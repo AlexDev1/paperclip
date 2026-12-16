@@ -14,6 +14,14 @@ export type InteractionResolverGovernance = Partial<
   Record<IssueThreadInteractionKind, InteractionResolverKindGovernance>
 >;
 
+export interface CompanyEmergencyStopStatus {
+  stoppedAt: Date | null;
+  stopReason: string | null;
+  activeRunCount: number;
+  cleanupPendingCount: number;
+  canResume: boolean;
+}
+
 export interface Company {
   id: string;
   name: string;

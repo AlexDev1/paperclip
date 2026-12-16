@@ -7,6 +7,7 @@ import {
   agents,
   approvals,
   budgetIncidents,
+  budgetRunAttempts,
   budgetPolicies,
   companies,
   costEvents,
@@ -16,6 +17,7 @@ import {
   nativeRunFinalizations,
   projects,
 } from "@paperclipai/db";
+import { admitRunAttemptInTransaction } from "../services/budget-run-attempts.js";
 import { budgetService, deliverBudgetEnforcement, hasPendingBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.ts";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -246,6 +248,42 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await flushBudgetEvaluationWork(db, { companyId });
     expect((await db.select().from(budgetIncidents).where(eq(budgetIncidents.id, incident.id)))[0])
       .toMatchObject({ status: "resolved", resolvedAt: expect.any(Date) });
+  });
+
+  it("replays the last allowed attempt and the denied attempt under a shared cap", async () => {
+    const first = await createBudgetFixture();
+    const second = await createBudgetFixture();
+    const amounts = { scopeType: "company", scopeId: first.companyId, metric: "attempted_runs", windowKind: "rolling_24h" } as const;
+    const budgets = budgetService(db);
+    await budgets.upsertPolicy(first.companyId, { ...amounts, amount: 1 }, null);
+
+    const addRun = (fixture: typeof first, agentId: string = fixture.agentId) => db.insert(heartbeatRuns)
+      .values({ companyId: fixture.companyId, agentId, status: "queued", invocationSource: "on_demand", triggerDetail: "manual" })
+      .returning().then(([run]) => run);
+    const [otherAgent] = await db.insert(agents).values({
+      name: "Second agent", companyId: first.companyId, role: "engineer", adapterType: "codex_local",
+    }).returning();
+    const invoke = (run: Awaited<ReturnType<typeof addRun>>) =>
+      db.transaction(tx => admitRunAttemptInTransaction(tx as unknown as typeof db, run, null));
+    const runs = [await addRun(first), await addRun(first, otherAgent.id)];
+    const outcomes = await Promise.all(runs.map(invoke));
+    expect(outcomes.filter(reason => reason === null)).toHaveLength(1);
+    expect(outcomes.find(Boolean)).toMatch(/Attempted-run limit reached/);
+    expect(await Promise.all(runs.map(invoke))).toEqual(outcomes);
+    expect(await invoke(await addRun(second))).toBeNull();
+    expect(await db.select().from(budgetRunAttempts).where(eq(budgetRunAttempts.companyId, second.companyId)))
+      .toHaveLength(0);
+
+    const attemptView = (await budgets.overview(first.companyId)).policies.find(policy => policy.metric === "attempted_runs");
+    expect(attemptView).toMatchObject({ observedAmount: 1, windowKind: "rolling_24h" });
+    expect(await budgets.getInvocationBlock(first.companyId, first.agentId)).toBeNull();
+    const [company] = await db.select().from(companies).where(eq(companies.id, first.companyId));
+    expect(company).toMatchObject({ status: "active", budgetMonthlyCents: 0 });
+
+    await db.update(budgetRunAttempts).set({ attemptedAt: new Date(Date.now() - 25 * 60 * 60 * 1000) })
+      .where(eq(budgetRunAttempts.companyId, first.companyId));
+    expect(await invoke(await addRun(first))).toBeNull();
+    expect(await Promise.all(runs.map(invoke))).toEqual(outcomes);
   });
 
   it("rejects another company's agent or project before allowing a no-policy invocation", async () => {

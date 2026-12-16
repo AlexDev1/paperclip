@@ -14,3 +14,9 @@ export async function lockBudgetAdmissionControls(tx: Db, companyId: string, pro
     if (!project) throw notFound("Budget project not found");
   }
 }
+
+export async function lockCompanyStopAdmission(tx: Db, companyId: string) {
+  const [company] = await tx.select({ stoppedAt: companies.stoppedAt })
+    .from(companies).where(eq(companies.id, companyId)).for("share");
+  return Boolean(company && !company.stoppedAt);
+}

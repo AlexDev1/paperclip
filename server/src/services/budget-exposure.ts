@@ -1,6 +1,7 @@
 import { addCents, normalizeCents, usdToUnits, unitsToCents } from "@paperclipai/shared";
 import { and, eq, gte, inArray, lt, or, sql, type SQL } from "drizzle-orm";
 import { budgetPolicies, budgetReservations, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { attemptWindow, countAdmittedRunAttempts, isAttemptWindow } from "./budget-run-attempts.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 
 export interface BudgetExposure {
@@ -22,6 +23,7 @@ export type ObservedSpend = BudgetExposure & {
 };
 
 export function budgetWindow(kind: string, now = new Date()) {
+  if (isAttemptWindow(kind)) return attemptWindow(kind, now);
   return kind === "lifetime" ? { start: new Date(0), end: new Date(Date.UTC(9999, 0, 1)) }
     : { start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)) };
 }
@@ -186,7 +188,14 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
         cross join (${runsQuery}) runs cross join (${browserQuery}) browser`);
     ({ ledger, held, runs, browser } = row);
   }
-  return policies.map((_, index) => {
+  return Promise.all(policies.map(async (policy, index) => {
+    if (policy.metric === "attempted_runs") {
+      const { start, end } = windows[index];
+      const total = await countAdmittedRunAttempts(db, policy, start, new Date(end.getTime() + 1));
+      return { windowStart: start, windowEnd: end, ledgerCents: "0", liveObservedCents: "0",
+        effectiveHeldCents: "0", total, totalExact: String(total), pendingRunCount: 0,
+        pendingTerminalRunCount: 0, unpricedEventCount: 0, unknownBrowserRunCount: 0 };
+    }
     const ledgerCents = normalizeCents(String(ledger[`total${index}`] ?? 0));
     const liveObservedCents = normalizeCents(String(runs[`live${index}`] ?? 0));
     const totalExact = addCents(ledgerCents, liveObservedCents);
@@ -195,7 +204,7 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
       ledgerCents, liveObservedCents, effectiveHeldCents: addCents(String(held[`held${index}`] ?? 0), String(runs[`unreserved${index}`] ?? 0), String(browser[`held${index}`] ?? 0)),
       total: Number(totalExact), totalExact, pendingRunCount, pendingTerminalRunCount: pendingRunCount,
       unpricedEventCount: Number(ledger[`unpriced${index}`] ?? 0), unknownBrowserRunCount: Number(browser[`unknown${index}`] ?? 0) };
-  });
+  }));
 }
 
 export async function computeObservedSpend(db: Db, policy: SpendPolicy, now = new Date()) {

@@ -8,6 +8,7 @@ import {
   agents,
   authUsers,
   agentWakeupRequests,
+  budgetRunAttempts,
   chatActions,
   chatConversations,
   chatDeliveries,
@@ -28,10 +29,13 @@ import {
   issues,
   issueTreeHolds,
   nativeRunFinalizations,
+  projects,
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
+import { budgetService } from "../services/budgets.js";
+import { COMPANY_STOP_ERROR_CODE, stopCompanyExecution } from "../services/company-emergency-stop.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { hasPendingNativeChildCompletion } from "../services/native-runtime/native-child-completion-delivery.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -559,6 +563,125 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]?.id).toBe(runId);
   });
+
+  it("lets a company Stop close admission while an issue wake is waiting to claim", async () => {
+    const gateway = await createControlledGatewayServer();
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const prefix = `T${companyId.slice(0, 6).toUpperCase()}`;
+    const claimReached = Promise.withResolvers<void>();
+    const releaseClaim = Promise.withResolvers<void>();
+    const heartbeat = heartbeatService(db, {
+      beforeChatControlRecoveryCheck: async ({ stage }) => {
+        if (stage === "claim") {
+          claimReached.resolve();
+          await releaseClaim.promise;
+        }
+      },
+    });
+
+    try {
+      await db.insert(companies).values(wakeCompanyRow(companyId, prefix));
+      await grantFixtureWorkspaceAccess(companyId, ["responsible-user", "user-1"]);
+      await db.insert(agents).values(wakeGatewayAgentRow(agentId, companyId, "Gateway Agent", gateway));
+      await db.insert(issues).values(wakeIssueRow(issueId, companyId, "Stop race", agentId, prefix));
+      const [comment] = await db.insert(issueComments)
+        .values(wakeUserCommentRow(companyId, issueId, "user-1", "Keep this message")).returning();
+      const wake = heartbeat.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId, commentId: comment.id },
+        contextSnapshot: { issueId, taskId: issueId, commentId: comment.id, wakeReason: "issue_commented" },
+        requestedByActorType: "user", requestedByActorId: "user-1",
+      });
+      await claimReached.promise;
+      const stop = stopCompanyExecution(db, companyId, "Operator stop", { actorType: "user", actorId: "user-1" },
+        (runId, reason) => heartbeat.cancelRun(runId, reason, { errorCode: COMPANY_STOP_ERROR_CODE, suppressImmediateRecovery: true }));
+      await waitFor(async () => {
+        const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
+        return Boolean(company.stoppedAt);
+      });
+      releaseClaim.resolve();
+      await wake;
+      expect(await stop).toMatchObject({ activeRunCount: 0, canResume: true });
+      expect(gateway.getAgentPayloads()).toHaveLength(0);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))[0])
+        .toMatchObject({ status: "cancelled", startedAt: null });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBeNull();
+      expect((await db.select().from(issueComments).where(eq(issueComments.id, comment.id)))[0].deletedAt).toBeNull();
+    } finally {
+      releaseClaim.resolve();
+      gateway.releaseFirstWait();
+      await heartbeat.drainActiveRunExecutions();
+      await gateway.close();
+    }
+  }, 30_000);
+
+  it("charges the queue and dispatch once and preserves a comment refused by its project limit", async () => {
+    const gateway = await createControlledGatewayServer();
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const prefix = `T${companyId.slice(0, 6).toUpperCase()}`;
+    const heartbeat = heartbeatService(db);
+    try {
+      await db.insert(companies).values(wakeCompanyRow(companyId, prefix));
+      await grantFixtureWorkspaceAccess(companyId, ["responsible-user", "user-1"]);
+      await db.insert(agents).values(wakeGatewayAgentRow(agentId, companyId, "Gateway Agent", gateway));
+      const [project] = await db.insert(projects).values({ companyId, name: "Capped project" }).returning();
+      await db.insert(issues).values({ ...wakeIssueRow(issueId, companyId, "Capped task", agentId, prefix), projectId: project.id });
+      await budgetService(db).upsertPolicy(companyId, {
+        scopeType: "project", scopeId: project.id, amount: 1, metric: "attempted_runs", windowKind: "rolling_24h",
+      }, null);
+
+      async function enqueueComment(body: string) {
+        const [comment] = await db.insert(issueComments)
+          .values(wakeUserCommentRow(companyId, issueId, "user-1", body)).returning();
+        const run = await heartbeat.wakeup(agentId, {
+          source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: { issueId, commentId: comment.id },
+          contextSnapshot: { issueId, taskId: issueId, commentId: comment.id, wakeReason: "issue_commented" },
+          requestedByActorType: "user", requestedByActorId: "user-1",
+        });
+        return { run, comment };
+      }
+
+      const first = await enqueueComment("Start work");
+      expect(first.run).not.toBeNull();
+      await waitFor(() => gateway.getAgentPayloads().length === 1);
+      const second = await enqueueComment("Queued follow-up");
+      expect(second.run).toBeNull();
+      expect(await selectDeferredWakeForAgent(companyId, agentId)).toBeTruthy();
+      gateway.releaseFirstWait();
+
+      await waitFor(async () => {
+        const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+        return rows.some((run) => run.errorCode === "attempted_run_limit_reached") &&
+          rows.some((run) => run.id === first.run?.id && run.status === "succeeded");
+      }, 30_000);
+      await heartbeat.drainActiveRunExecutions();
+      expect(gateway.getAgentPayloads()).toHaveLength(1);
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+      const refused = runs.find((run) => run.errorCode === "attempted_run_limit_reached")!;
+      expect(refused).toMatchObject({ status: "cancelled", startedAt: null });
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, refused.wakeupRequestId!)))[0])
+        .toMatchObject({ status: "cancelled", claimedAt: null });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0])
+        .toMatchObject({ checkoutRunId: null, executionRunId: null });
+      expect((await db.select().from(issueComments).where(eq(issueComments.id, second.comment.id)))[0])
+        .toMatchObject({ body: "Queued follow-up", deletedAt: null });
+      expect(await db.select().from(budgetRunAttempts).where(eq(budgetRunAttempts.companyId, companyId)))
+        .toEqual(expect.arrayContaining([
+          expect.objectContaining({ runId: first.run?.id, projectId: project.id, deniedReason: null }),
+          expect.objectContaining({ runId: refused.id, projectId: project.id, deniedReason: expect.stringMatching(/project/) }),
+        ]));
+      expect(await db.select().from(budgetRunAttempts).where(eq(budgetRunAttempts.companyId, companyId))).toHaveLength(2);
+    } finally {
+      gateway.releaseFirstWait();
+      await heartbeat.drainActiveRunExecutions();
+      await gateway.close();
+    }
+  }, 60_000);
 
   it("batches deferred comment wakes and forwards the ordered batch to the next run", async () => {
     const gateway = await createControlledGatewayServer();

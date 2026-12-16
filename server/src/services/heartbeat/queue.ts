@@ -1,3 +1,6 @@
+import { lockCompanyStopAdmission } from "../budget-admission-controls.js";
+import { admitRunAttemptInTransaction } from "../budget-run-attempts.js";
+import { resolveLedgerScopeForRun } from "./run-state.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -273,7 +276,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
   cancelRunInternal: (runId: string, reason?: string,
-    options?: { errorCode?: string; resultJson?: Record<string, unknown> }) => Promise<unknown>;
+    options?: { errorCode?: string; resultJson?: Record<string, unknown>; suppressImmediateRecovery?: boolean }) => Promise<unknown>;
   cancelActiveForAgentInternal: (agentId: string, reason: string) => Promise<unknown>;
   resumeExecutionWaitComments: (scope?: DeferredReceiptRecoveryOptions) => Promise<unknown>;
   resumeQueuedCommentInterrupt: (companyId: string, queueId: string) => Promise<unknown>;
@@ -666,7 +669,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const issueId = readNonEmptyString(
       parseObject(run.contextSnapshot).issueId,
     );
-    if (!issueId || run.invocationSource !== "automation") return onClear(db);
+    if (!issueId || run.invocationSource !== "automation") {
+      if (stage !== "claim") return onClear(db);
+      return db.transaction(async tx => {
+        const typedTx = tx as unknown as Db;
+        return await lockCompanyStopAdmission(typedTx, run.companyId) ? onClear(typedTx) : null;
+      });
+    }
     await options.beforeChatControlRecoveryCheck?.({
       runId: run.id,
       issueId,
@@ -707,6 +716,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     try {
       const attempt = () => db.transaction(async (tx) => {
         terminal = null;
+        if (stage === "claim" && !await lockCompanyStopAdmission(tx as unknown as Db, run.companyId)) return null;
         // Same queue-edit lock order, then the close committer's conversation
         // row. NOWAIT releases partial locks on contention. Claim defers to the
         // queue; dispatch retries this transaction before considering failure.
@@ -1531,10 +1541,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         issueId,
         stage: "claim",
       });
+    let denied: { reason: string } | undefined;
+    const admitAttempt = async (tx: Db, lockedRun: typeof heartbeatRuns.$inferSelect) => {
+      const { projectId } = await resolveLedgerScopeForRun(tx, lockedRun.companyId, lockedRun);
+      const reason = await admitRunAttemptInTransaction(tx, lockedRun, projectId);
+      if (reason) denied = { reason };
+      return !reason;
+    };
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
+              if (!await lockCompanyStopAdmission(tx as unknown as Db, run.companyId)) return { kind: "stale" as const, run: null };
               // Match the queue-edit lock order: issue, wake, then run. Once the
               // run becomes running, a concurrent discard must observe the
               // claimed wake and return an explicit conflict; if discard wins,
@@ -1684,6 +1702,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   await assertNoExternalOverlap(tx, run.companyId, run.agentId);
                   await assertAgentRunSlotFree(tx, run);
                 });
+                if (!await admitAttempt(tx as unknown as Db, lockedRun)) return { kind: "stale" as const, run: null };
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 const [claimedRun] = await tx
                   .update(heartbeatRuns)
@@ -1783,6 +1802,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await assertNoExternalOverlap(tx, run.companyId, run.agentId);
                 await assertAgentRunSlotFree(tx, run);
               });
+              if (!await admitAttempt(tx as unknown as Db, lockedRun)) return { kind: "stale" as const, run: null };
               await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
               await tx
                 .update(agentWakeupRequests)
@@ -1885,7 +1905,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             return tx.transaction(async (reviewTx) => {
               const reviewClaim = await claimQueuedNativeReviewRun(reviewTx as unknown as Db, {
-                run, claimedAt, claimValues,
+                run, claimedAt, claimValues, admitAttempt,
                 agentNameKey: normalizeAgentNameKey(agent.name),
               });
               confirmRunAdmissionStillOpen(reviewClaim);
@@ -1906,6 +1926,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await assertNoExternalOverlap(claimTx, run.companyId, run.agentId);
               await assertAgentRunSlotFree(claimTx, run);
             });
+            if (!await admitAttempt(claimTx as unknown as Db, lockedRun)) return null;
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
@@ -1922,6 +1943,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           throw error;
         });
+    if (denied) {
+      const { reason } = denied;
+      const cancel = async () => {
+        await cancelRunInternal(run.id, reason, {
+          errorCode: "attempted_run_limit_reached", suppressImmediateRecovery: true,
+        });
+      };
+      if (deferredCancellations) deferredCancellations.push(cancel);
+      else await cancel();
+      return null;
+    }
     if (!claimed) return null;
 
     publishLiveEvent({
@@ -1948,45 +1980,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (!nativeReviewContext) {
       crashPoint("wake.claim.after_run_running_before_wakeup_claimed");
       await setWakeupStatus(claimed.wakeupRequestId, "claimed", { claimedAt });
-    }
-
-    // Fix A (lazy locking): stamp executionRunId now that the run is actually running,
-    // not at queue time. Guard is idempotent — safe if called more than once.
-    const claimedContext = parseObject(claimed.contextSnapshot);
-    const claimedIssueId = readNonEmptyString(claimedContext.issueId);
-    const claimedWakeReason = readNonEmptyString(claimedContext.wakeReason);
-    if (
-      !nativeReviewContext && claimedIssueId &&
-      claimedWakeReason !== "source_scoped_recovery_action"
-    ) {
-      const claimedAgent = await getAgent(claimed.agentId);
-      await db
-        .update(issues)
-        .set({
-          executionRunId: claimed.id,
-          executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
-          executionLockedAt: claimedAt,
-          updatedAt: claimedAt,
-        })
-        .where(
-          and(
-            eq(issues.id, claimedIssueId),
-            eq(issues.companyId, claimed.companyId),
-            // Mention/context runs can touch an issue, but only the current assignee
-            // owns the issue execution lock shown as the active run.
-            eq(issues.assigneeAgentId, claimed.agentId),
-            ["native_safe_replacement", "native_provider_overloaded"].includes(claimed.scheduledRetryReason ?? "")
-              ? or(
-                  isNull(issues.checkoutRunId),
-                  eq(issues.checkoutRunId, claimed.id),
-                )
-              : undefined,
-            or(
-              isNull(issues.executionRunId),
-              eq(issues.executionRunId, claimed.id),
-            ),
-          ),
-        );
     }
 
     return claimed;
