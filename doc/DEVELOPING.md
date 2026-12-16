@@ -440,8 +440,10 @@ pnpm verify --base origin/master
 The command compares the actual working tree with the merge base of the supplied
 local ref, including committed, staged, unstaged, deleted, renamed, and untracked
 paths. The default ref is local `origin/master`, falling back to `master`; it does
-not fetch. Tests read the current working-tree bytes. CI must still verify the
-final committed revision. The task/input policy, conservative import and file-read
+not fetch. Tests read the current working-tree bytes. Report local and CI results
+for the final revision and ask the owner before merging, as described in
+[AGENTS.md, section 7](../AGENTS.md#решение-владельца-перед-слиянием).
+The task/input policy, conservative import and file-read
 graph, exact Vitest specifications, and stable test runner are shared with CI.
 Serialized server tests retain their owner. Native server tests remain in local
 coverage. Selected chat tests retain six sequential isolated line shards.
@@ -477,7 +479,7 @@ attempts do not publish passes. Inputs changed during a run invalidate its resul
 
 Exit 2 reports a broad input, incomplete graph, or unsupported selection. It does
 not silently launch the full suite or claim affected coverage passed. Use focused
-checks and required CI to close that gap, or explicitly request a broad local run:
+checks and CI to close that gap, or explicitly request a broad local run:
 
 ```sh
 pnpm verify --full
@@ -486,7 +488,7 @@ pnpm verify --no-cache
 
 `--full` executes the complete existing Vitest path with fresh integration coverage.
 `--no-cache` bypasses pass/plan reuse and does not save passes. A fresh failed or
-interrupted attempt removes its old reusable pass. Required CI on the final tested
+interrupted attempt removes its old reusable pass. CI on the final tested
 revision may supply broad typecheck/build/test coverage for a PR handoff; do not
 repeat a full local suite solely because a chat resumed or a PR is ready. Keep
 release checks and any real browser, provider, local-platform or acceptance proof.

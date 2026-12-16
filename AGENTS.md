@@ -129,8 +129,8 @@ local verification" in `doc/DEVELOPING.md` for how reuse and invalidation work.
 Follow these rules:
 
 - **Exit 2 means the change needs broader verification.** Run focused checks and
-  let required CI supply that coverage, or explicitly use `pnpm verify --full`
-  for the full local Vitest suite. Do not automatically follow exit 2 with a full
+  report any gaps. CI can provide broader coverage. Use `pnpm verify --full`
+  to request the full local Vitest suite. Do not automatically follow exit 2 with a full
   local run.
 - **Do not default to repo-wide checks.** Do not run repo-wide typecheck, build,
   or test on every heartbeat when a narrower check is enough to prove the change.
@@ -139,13 +139,11 @@ Follow these rules:
 - **Browser suites stay opt-in.** Run `pnpm test:e2e` and
   `pnpm test:release-smoke` only when your change touches them or when you are
   explicitly verifying CI/release flows.
-- **CI covers the final revision.** For a PR-ready handoff, run the relevant local
-  checks and require the applicable CI typecheck, build, and test checks to pass
-  for the final tested revision. Record their scope, revision, environment, and
-  result links. Fresh CI can supply broad coverage; do not duplicate a full local
-  run merely to prepare a PR, resume a chat, or repeat unchanged passing
-  verification. A selected local pass does not replace required CI, release
-  qualification, browser acceptance, or a local/platform-specific regression.
+- **Report verification for the final revision.** Run the relevant local checks
+  and record the scope, revision, environment and results of local checks and CI.
+  Reuse valid results where possible. Disclose missing coverage and failures
+  in the [pre-merge report](#решение-владельца-перед-слиянием). Keep release,
+  browser and platform-specific verification separate from local test results.
 - **Evidence expires.** After edits or a rebase, rerun affected checks and
   invalidate evidence whose inputs or required coverage changed. Failed or
   interrupted attempts are never passes.
@@ -166,6 +164,27 @@ pnpm build
 `pnpm test` and `pnpm test:run` run the full suite. If memory is limited, use
 `node scripts/typecheck-low-memory.mjs` instead of `pnpm -r typecheck`. See
 "Typecheck memory" in `doc/test-infrastructure.md`.
+
+### Решение владельца перед слиянием
+
+Перед слиянием каждого PR, в том числе в `develop` и `master`, сначала покажите
+владельцу короткий отчёт прямо в чате. Укажите:
+
+- номер PR, исходную и целевую ветки, текущие SHA `head` и `base`;
+- что внедряем, что изменится для пользователей и агентов, какие данные затронуты;
+- какие локальные проверки прошли, что показал CI для этих SHA, что упало,
+  ещё выполняется или не проверено;
+- известные риски, последствия для пользователей и рекомендуемое действие.
+
+После отчёта спросите владельца, сливать ли PR сейчас, ждать результатов CI
+или сначала исправить замечания. Дождитесь явного ответа. Успешный CI сам по
+себе не разрешает слияние. Если полный CI не прошёл или результат неизвестен,
+для слияния нужно явное согласие владельца принять перечисленные риски.
+Сохраните фактический статус проверок и соблюдайте ограничения защиты ветки.
+
+Перед слиянием повторно сверьте SHA и результаты проверок. Если изменился
+`head` или `base` либо обнаружились новые риски, обновите отчёт и снова
+запросите решение. Для выкладки в прод требуется отдельное разрешение.
 
 ### Как проверить Paperclip CI через API
 
@@ -218,8 +237,8 @@ read_paperclip_gitlab "pipelines/$PIPE/jobs?per_page=100&include_retried=false" 
 )
 ```
 
-Перед слиянием повторите запрос и сверьте вывод. Код завершения команды показывает, удалось ли получить данные.
-Результат CI проверяйте по всем трём условиям.
+Для отчёта проверьте результат CI по всем трём условиям ниже. Код завершения команды показывает только то, удалось ли получить данные.
+Сообщайте об успешном полном CI лишь при выполнении всех трёх условий.
 
 1. Во втором блоке JSON поле `state` у статуса GitHub равно `success`. В ответе GitLab поле `status` пайплайна тоже равно `success`. В первом блоке `state` описывает сам PR.
 2. GitLab `sha` указывает на конфигурацию CI. В ней `PC_PR` совпадает с номером PR, `PC_HEAD` и `PC_BASE` полностью совпадают с `head` и `base` из GitHub. Нужен `PC_MODE full`. Режим `probe` проверяет только связь и контракты.
@@ -227,7 +246,7 @@ read_paperclip_gitlab "pipelines/$PIPE/jobs?per_page=100&include_retried=false" 
 
 В первом запуске для PR №5 поля назывались `PR_SHA` и `DEVELOP_SHA`, а задание `focused` называлось `communication`. Следующий запуск был `probe`.
 
-При `pending` или пустом статусе повторите запрос через минуту. При `failure` откройте `web_url` упавшего задания.
+При `pending` или пустом статусе укажите это в отчёте. Если ждёте CI, повторите запрос через минуту. При `failure` откройте `web_url` упавшего задания.
 Исправление отправьте обычным push в ветку PR. При `error`, ошибке API или несовпадении ревизий проверка не подтверждена.
 Передайте оператору номер PR, `head`, `base` и доступные ID запуска и задания. Не публикуйте внутренние логи в публичном PR.
 
@@ -279,7 +298,7 @@ Fill in every section of [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUE
 A change is done when all are true:
 
 1. Behavior matches what the task asked for and preserves the invariants in section 5
-2. Relevant local verification and required CI typecheck, test, and build checks pass for the final revision, with any acceptance or platform-specific gaps resolved (section 7)
+2. Relevant local verification and CI results for the final revision are reported, including any gaps. Before merging, obtain the owner's explicit decision after the report in section 7.
 3. Contracts are synced across db/shared/server/ui
 4. Docs updated when behavior or commands change. `doc/DEVELOPING.md` holds setup, commands, and everyday workflow only, and `doc/DATABASE.md` holds database setup and the rules for every schema change. Put a note about how a subsystem behaves in that subsystem's doc (see "More documentation" in `doc/DEVELOPING.md`), or leave it in the PR description when the code and tests already say it.
 5. PR description follows the [PR template](.github/PULL_REQUEST_TEMPLATE.md) with all sections filled in (including Model Used)
