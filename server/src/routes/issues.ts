@@ -469,6 +469,7 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks, type InteractionResolutionMutationOptions } from "../services/issue-thread-interactions.js";
+import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -8840,7 +8841,7 @@ export function issueRoutes(
       ...recentCommentsAndFacts,
       recentActivity,
       recentRuns,
-      interactions,
+      interactions: interactions.map(presentReviewQuestion),
       attachments,
       liveRuns,
       activeRun,
@@ -19132,7 +19133,7 @@ export function issueRoutes(
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
-    res.json(interactions);
+    res.json(req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion));
   });
 
   router.post(

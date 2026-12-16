@@ -19,7 +19,7 @@ import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers } from "./question-interaction-answers.js";
+import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -2275,6 +2275,9 @@ function normalizeQuestionAnswers(args: {
     const otherText = args.textQuestionIds?.has(answer.questionId)
       ? answer.otherText ?? ""
       : normalizeEscapedLineBreaks(answer.otherText ?? "").trim();
+    if (otherText && question.allowOther === false && !question.options.some(option => option.freeText)) {
+      throw unprocessable(`Question ${answer.questionId} only allows listed options`);
+    }
     answerByQuestionId.set(answer.questionId, {
       questionId: answer.questionId,
       optionIds: uniqueOptionIds,
@@ -7360,7 +7363,10 @@ export function issueThreadInteractionService(
       ) as AskUserQuestionsInteraction;
       const welcome = interaction.idempotencyKey === `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issue.id}`
         && !current.createdByAgentId && !current.createdByUserId;
-      const payload = welcome ? onboardingWelcomeQuestionPayload() : interaction.payload;
+      const payload = pendingReviewQuestionPayload(
+        welcome ? onboardingWelcomeQuestionPayload() : interaction.payload,
+        interaction.idempotencyKey,
+      );
       const normalizedAnswers = normalizeQuestionAnswers({
         questions: payload.questions,
         textQuestionIds: new Set((payload.questionSet?.questions ?? [])
@@ -7416,7 +7422,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            ...(welcome ? { payload } : {}),
+            payload,
             status: "answered",
             result: {
               version: 1,

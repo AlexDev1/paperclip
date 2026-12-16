@@ -77,3 +77,88 @@ test("a routine delivers a first digest, unread state, source link and replyable
     await expect(page.getByText("The first PR in your morning digest is PR 123.", { exact: true })).toBeVisible({ timeout: 45_000 });
   } finally { await f.restore(); }
 });
+
+test("keeps screenshots and legacy answers attached to their question across Task and Inbox", async ({ page, request, context }) => {
+  const fixture = await setup(request);
+  const inbox = await context.newPage();
+  const screenshot = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB6kAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const createIssue = (title: string) => request.post(`/api/companies/${fixture.company.id}/issues`, {
+    data: { title, status: "backlog" },
+  }).then(json);
+  const questionPath = (id: string) => `/api/issues/${id}/interactions`;
+  const createQuestion = (issueId: string, title: string) => request.post(questionPath(issueId), {
+    data: {
+      kind: "ask_user_questions", title, continuationPolicy: "none",
+      payload: {
+        version: 1,
+        questions: [
+          { id: "notes", prompt: "What should we record?", required: true, selectionMode: "single",
+            options: [{ id: "written", label: "Write notes", freeText: true }] },
+          { id: "decision", prompt: "Which result should we file?", required: true, selectionMode: "single",
+            allowOther: false, options: [{ id: "keep", label: "Keep the result" }, { id: "replace", label: "Replace the result" }] },
+        ],
+      },
+    },
+  }).then(json);
+  const draft = (target: typeof page) => target.getByTestId("question-text-answer-composer").locator("[contenteditable=true]");
+  const fileInput = (target: typeof page) => target.getByLabel("Attach image to answer for What should we record?");
+  try {
+    const first = await createIssue("Question attachment draft");
+    const second = await createIssue("Separate question draft");
+    const firstQuestion = await createQuestion(first.id, "Attachment confirmation");
+    await createQuestion(second.id, "Separate confirmation");
+    const taskRoute = (id: string) => `/${fixture.company.issuePrefix}/issues/${id}`;
+
+    await page.goto(taskRoute(first.identifier));
+    await draft(page).fill("Keep this context");
+    await fileInput(page).setInputFiles({ name: "discard.png", mimeType: "image/png", buffer: screenshot });
+    await expect(page.getByRole("img", { name: "discard.png" })).toBeVisible();
+    await draft(page).press("ControlOrMeta+a");
+    await draft(page).press("Backspace");
+    await expect(page.getByRole("img", { name: "discard.png" })).toHaveCount(0);
+    await draft(page).fill("Keep this context");
+    await fileInput(page).setInputFiles({ name: "evidence.png", mimeType: "image/png", buffer: screenshot });
+    await expect(page.getByRole("img", { name: "evidence.png" })).toBeVisible();
+
+    await page.goto(taskRoute(second.identifier));
+    await expect(draft(page)).toBeVisible();
+    await expect(draft(page)).not.toContainText("Keep this context");
+    await expect(page.getByRole("img", { name: "evidence.png" })).toHaveCount(0);
+    await page.goto(taskRoute(first.identifier));
+    await expect(draft(page)).toContainText("Keep this context");
+    await expect(page.getByRole("img", { name: "evidence.png" })).toBeVisible();
+
+    await inbox.goto(`/${fixture.company.issuePrefix}/decisions`);
+    await inbox.getByText("Attachment confirmation", { exact: true }).click();
+    await expect(draft(inbox)).toContainText("Keep this context");
+    await expect(inbox.getByRole("img", { name: "evidence.png" })).toBeVisible();
+    await inbox.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(inbox.getByRole("radio", { name: "Other", exact: true })).toHaveCount(0);
+    await expect(inbox.getByRole("img", { name: "evidence.png" })).toHaveCount(0);
+    await inbox.getByRole("radio", { name: "Keep the result" }).click();
+    await inbox.getByRole("button", { name: "Submit answers", exact: true }).click();
+
+    await expect.poll(async () => {
+      const interactions = await request.get(questionPath(first.id)).then(json);
+      return interactions.find((item: { id: string; status: string }) => item.id === firstQuestion.id)?.status;
+    }).toBe("answered");
+    const interactions = await request.get(questionPath(first.id)).then(json);
+    const receipt = interactions.find((item: { id: string }) => item.id === firstQuestion.id);
+    expect(receipt.result.answers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ questionId: "notes", text: expect.stringMatching(/Keep this context[\s\S]*evidence\.png.*\/api\/attachments\//) }),
+      expect.objectContaining({ questionId: "decision", optionIds: ["keep"] }),
+    ]));
+    expect(JSON.stringify(receipt.result)).not.toContain("discard.png");
+    const resultImage = page.getByRole("img", { name: "evidence.png" });
+    await expect(resultImage).toBeVisible();
+    const resultSrc = await resultImage.getAttribute("src");
+    expect(resultSrc).toMatch(/\/api\/attachments\/[0-9a-f-]+\/content/);
+    expect((await request.get(resultSrc!)).ok()).toBe(true);
+  } finally {
+    await inbox.close();
+    await fixture.restore();
+  }
+});
