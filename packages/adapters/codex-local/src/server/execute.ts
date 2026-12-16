@@ -150,6 +150,8 @@ function firstNonEmptyLine(text: string): string {
   );
 }
 
+const QUALIFIED_OBSERVABILITY_VERSIONS = ["0.170.0", "0.177.4", "0.178.0"];
+
 // Benign stderr lines that never explain a nonzero exit and must not be
 // surfaced as the run error: Codex always prints the YOLO approvals warning
 // because this adapter passes the approvals-bypass flag itself, and
@@ -1188,12 +1190,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
             cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
-          qualified = version.exitCode === 0 && /^codex-cli 0\.(?:170\.0|177\.4)$/.test(version.stdout.trim());
+          qualified = version.exitCode === 0 && QUALIFIED_OBSERVABILITY_VERSIONS.some(
+            (release) => version.stdout.trim() === `codex-cli ${release}`,
+          );
         } catch { /* Export qualification must not block baseline work. */ }
         if (!qualified) {
           await observabilityProfile.cleanup();
           observabilityProfile = null;
-          await onLog("stderr", "[paperclip] Company observability was not applied: expected Codex CLI 0.170.0 or 0.177.4.\n");
+          await onLog("stderr", `[paperclip] Company observability was not applied: expected Codex CLI ${QUALIFIED_OBSERVABILITY_VERSIONS.join(", ")}.\n`);
         }
       }
       const loggedEnv = buildInvocationEnvForLogs(env, {
