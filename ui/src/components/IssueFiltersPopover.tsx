@@ -1,3 +1,4 @@
+import { issuePriorityLabels } from "../lib/issue-priority-labels";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -372,8 +373,8 @@ export function IssueFiltersPopover({
                         checked={state.priorities.includes(priority)}
                         onCheckedChange={() => onChange({ priorities: toggleIssueFilterValue(state.priorities, priority) })}
                       />
-                      <PriorityIcon priority={priority} />
-                      <span className="text-sm">{issueFilterLabel(priority)}</span>
+                      <PriorityIcon priority={priority} decorative />
+                      <span className="text-sm">{issuePriorityLabels[priority]}</span>
                     </label>
                   ))}
                 </div>

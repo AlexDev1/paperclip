@@ -1,3 +1,5 @@
+import { PriorityIcon } from "./PriorityIcon";
+import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
@@ -835,16 +837,18 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   }
 
   // Debounced draft saving
-  const scheduleSave = useCallback((draft: IssueDraft) => {
+  const scheduleSave = useCallback((draft: IssueDraft, immediate = false) => {
     if (draftOwner === undefined && (unboundFormDraft.current || draft.title.trim() || draft.description.trim())) unboundFormDraft.current = draft;
     if (draftTimer.current) clearTimeout(draftTimer.current);
-    draftTimer.current = setTimeout(() => {
+    const save = () => {
       const owner = readOwner();
       if (owner !== undefined && (draftOwner === undefined || owner === draftOwner)) {
         if (draft.title.trim() || draft.description.trim()) saveDraft(owner, draft);
         else clearDraft(owner);
       }
-    }, DEBOUNCE_MS);
+    };
+    if (immediate) save();
+    else draftTimer.current = setTimeout(save, DEBOUNCE_MS);
   }, [draftOwner, readOwner]);
 
   const setIssueText = useCallback((nextTitle: string, nextDescription: string) => {
@@ -856,7 +860,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   }, []);
 
   const queueDraftSave = useCallback(
-    (overrides: { title?: string; description?: string } = {}) => {
+    (overrides: { title?: string; description?: string } = {}, immediate = false) => {
       if (!newIssueOpen) return;
       const nextTitle = overrides.title ?? titleRef.current;
       const nextDescription = overrides.description ?? descriptionRef.current;
@@ -882,7 +886,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         workMode,
         isPrivate,
         composerSettings,
-      });
+      }, immediate);
     },
     [
       newIssueOpen,
@@ -1496,7 +1500,10 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     <Dialog
       open={newIssueOpen}
       onOpenChange={(open) => {
-        if (!open && !submittingRecoveredCreate) closeNewIssue();
+        if (!open && !submittingRecoveredCreate) {
+          queueDraftSave({}, true);
+          closeNewIssue();
+        }
       }}
     >
       <DialogContent
@@ -1842,6 +1849,14 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                         );
                       }}
                     />
+                    {SHOW_TASK_PRIORITY_UI && (
+                      <PriorityIcon
+                        priority={priority || "medium"}
+                        onChange={setPriority}
+                        disabled={submittingRecoveredCreate}
+                        showLabel
+                      />
+                    )}
                     {canChooseWorktrees ? (
                       <ComposerWorktreePicker
                         mode={executionWorkspaceMode}

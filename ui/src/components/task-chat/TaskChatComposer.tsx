@@ -1407,7 +1407,7 @@ export function TaskChatComposer({
           className="flex h-11 min-w-0 items-center gap-2 px-2.5"
           data-testid="task-chat-composer-context"
           role="group"
-          aria-label="Task project and worktrees"
+          aria-label="Task settings"
         >
           {creation.contextBar}
         </TaskChatComposerBar>

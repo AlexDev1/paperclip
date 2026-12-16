@@ -1,8 +1,9 @@
 import { Fragment, useId, useState, type ReactNode } from "react";
-import type { Issue } from "@paperclipai/shared";
-import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
+import type { Issue, IssuePriority } from "@paperclipai/shared";
+import { ChevronDown, ChevronRight, GitBranch, Plus } from "lucide-react";
 import { buildIssueTree } from "../lib/issue-tree";
-import { issueFilterLabel, issueUpdatedTime } from "../lib/issue-filters";
+import { issuePriorityLabels } from "../lib/issue-priority-labels";
+import { issueFilterLabel, issuePriorityOrder, issueUpdatedTime } from "../lib/issue-filters";
 import { paperclipHumanAvatarUrl } from "../lib/issue-chat-human-author";
 import { defaultTaskListColumns, defaultTaskListSort, isTaskListColumnSort, taskListOrderToIssueSort, type TaskListColumnId, type TaskListSort, type TaskListOrder } from "../lib/task-list";
 import { sortIssues } from "../lib/issue-sort";
@@ -31,7 +32,7 @@ export type TaskListItem = {
   assigneeUserAvatarUrl?: string | null;
 };
 
-export type TaskListGrouping = "none" | "status" | "project";
+export type TaskListGrouping = "none" | "status" | "project" | "priority";
 
 /** Keep matching subtasks in their hierarchy without pulling in unrelated siblings. */
 export function includeTaskListAncestors(items: readonly TaskListItem[], matches: readonly TaskListItem[]): TaskListItem[] {
@@ -77,7 +78,7 @@ function TaskChatPreload({ companyId, targets }: { companyId: string; targets: r
 }
 
 /** Opt-in collection built from the reviewed row, hierarchy and column primitives. */
-export function TaskList({ items, allItems = items, initialColumns = defaultTaskListColumns, density = "comfortable", collapsedIds, onCollapsedIdsChange, groupBy = "none", emptyState, issueLinkState, collectionKey, preferenceLocation, sort: controlledSort, onSortChange, preloadCompanyId, getArchiveAction }: {
+export function TaskList({ items, allItems = items, initialColumns = defaultTaskListColumns, density = "comfortable", collapsedIds, onCollapsedIdsChange, groupBy = "none", onCreateInPriority, emptyState, issueLinkState, collectionKey, preferenceLocation, sort: controlledSort, onSortChange, preloadCompanyId, getArchiveAction }: {
   items: readonly TaskListItem[];
   allItems?: readonly TaskListItem[];
   initialColumns?: readonly TaskListColumnId[];
@@ -85,6 +86,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
   collapsedIds?: ReadonlySet<string>;
   onCollapsedIdsChange?: (ids: ReadonlySet<string>) => void;
   groupBy?: TaskListGrouping;
+  onCreateInPriority?: (priority: IssuePriority) => void;
   emptyState?: ReactNode;
   issueLinkState?: unknown;
   /** Company/person/view/filter identity; membership changes do not reset it. */
@@ -120,7 +122,24 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
     rowIds.push(issue.id);
     if (!collapsed.has(issue.id)) for (const child of childMap.get(issue.id) ?? []) collectRows(child);
   };
-  roots.forEach(collectRows);
+  const getGroup = (root: Issue) => {
+    if (groupBy === "priority") return root.priority;
+    if (groupBy === "status") return issueFilterLabel(root.status);
+    if (groupBy === "project") return root.project?.name ?? "No project";
+    return "";
+  };
+  const groups = new Map<string, Issue[]>(groupBy === "priority" ? issuePriorityOrder.map(priority => [priority, []]) : []);
+  for (const root of roots) {
+    const group = getGroup(root);
+    const groupRoots = groups.get(group);
+    if (groupRoots) groupRoots.push(root);
+    else groups.set(group, [root]);
+  }
+  if (groupBy === "priority") {
+    for (const groupRoots of groups.values()) groupRoots.forEach(collectRows);
+  } else {
+    roots.forEach(collectRows);
+  }
   const { limit, hasMore, sentinel, loadMore } = useTaskRowBudget(rowIds, JSON.stringify([collectionKey ?? localKey, sort ?? defaultTaskListSort, groupBy]));
   const renderedIds = new Set(rowIds.slice(0, limit));
   const updateColumns = (next: readonly TaskListColumnId[]) => {
@@ -172,11 +191,6 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
       </Fragment>
     );
   };
-  const groups = new Map<string, Issue[]>();
-  for (const root of roots) {
-    const label = groupBy === "status" ? issueFilterLabel(root.status) : groupBy === "project" ? root.project?.name ?? "No project" : "";
-    groups.set(label, [...(groups.get(label) ?? []), root]);
-  }
   // The top rendered rows, in display order. The walk is lazy: it stops after
   // the preload limit, whatever the size of the list.
   function* displayedRows(): Generator<Issue> {
@@ -192,13 +206,23 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
       <TaskListColumnHeader sort={sort && isTaskListColumnSort(sort) ? sort : undefined} onSortChange={setSort} onColumnOrderChange={setColumnOrder} />
       {items.length === 0 ? emptyState : (
         <div aria-label={`${density} task list`}>
-          {[...groups].map(([label, groupRoots]) => groupRoots.some(issue => renderedIds.has(issue.id)) ? (
-            <Fragment key={label}>
-              {label ? <IssueGroupHeader label={label} className="task-list-group-heading" trailing={<span className="text-xs text-muted-foreground">{groupRoots.length}</span>} /> : null}
+          {[...groups].map(([group, groupRoots]) => {
+            if (!groupRoots.some(issue => renderedIds.has(issue.id))) return null;
+            const priority = groupBy === "priority" ? groupRoots[0].priority : undefined;
+            const label = priority ? issuePriorityLabels[priority] : group;
+            return <Fragment key={group}>
+              {label ? <IssueGroupHeader label={label} className="task-list-group-heading" trailing={
+                <div className="flex items-center gap-1">
+                  <span className="text-xs text-muted-foreground">{groupRoots.length}</span>
+                  {priority && onCreateInPriority ? (
+                    <Button type="button" variant="ghost" size="icon-xs" aria-label={`New task in ${label}`} onClick={() => onCreateInPriority(priority)}><Plus aria-hidden /></Button>
+                  ) : null}
+                </div>
+              } /> : null}
               {groupRoots.filter(issue => renderedIds.has(issue.id)).map(issue => <TaskRowGroup key={issue.id} role="rowgroup" aria-label={`${issue.title} task group`}
                 data-density={density} className={childMap.get(issue.id)?.length ? undefined : "task-row-deferred"}>{renderBranch(issue, 0)}</TaskRowGroup>)}
-            </Fragment>
-          ) : null)}
+            </Fragment>;
+          })}
         </div>
       )}
       {hasMore ? <div ref={sentinel} className="flex items-center gap-3 py-2 text-sm text-muted-foreground">

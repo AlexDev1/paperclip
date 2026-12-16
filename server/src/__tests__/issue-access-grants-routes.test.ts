@@ -347,12 +347,14 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
 
     await request(admin).get(`/api/issues/${issueId}?breakGlass=true&view=core`).expect(404);
     await request(member).put(`/api/issues/${issueId}/title`).send({ title: "Another title" }).expect(404);
+    await request(member).patch(`/api/issues/${issueId}`).send({ priority: "critical" }).expect(404);
     await request(member).put(`/api/issues/${issueId}/title`).send({
       title: "Another title", onlyIfProvisional: true,
     }).expect(404);
     await request(admin).post(`/api/issues/${issueId}/admin/force-release`).expect(404);
     const original = await request(owner).get(`/api/issues/${issueId}?view=core`).expect(200);
     expect(original.body.title).toBe("Confidential root");
+    expect(original.body.priority).toBe("medium");
     const renamed = await request(owner).put(`/api/issues/${issueId}/title`).send({ title: "My dashboard" }).expect(200);
     expect(renamed.body.title).toBe("My dashboard");
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.break_glass_read"))).toEqual([]);
