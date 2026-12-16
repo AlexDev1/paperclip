@@ -389,14 +389,15 @@ test("PM, Architect, Lead, Dev, Reviewer и QA выполняют маршрут
   const agents = Object.fromEntries(await Promise.all(roles.map(async (name) => {
     const { id } = await request.post(`/api/companies/${f.company.id}/agents`, {
       data: { name, role: name === "PM" ? "pm" : name === "QA" ? "qa" : "engineer", adapterType: "process",
+        adapterConfig: { command: process.execPath, args: ["-e", ""] },
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } },
     }).then(json);
-    await request.patch(`/api/agents/${id}/permissions`, { data: { canAssignTasks: true } }).then(json);
+    await request.patch(`/api/agents/${id}/permissions`, { data: { canAssignTasks: true, canCreateAgents: false } }).then(json);
     return [name, id];
   })));
   const fixturePath = new URL("./fixtures/communication-autopilot.mjs", import.meta.url);
   await Promise.all(roles.map((role) => request.patch(`/api/agents/${agents[role]}`, {
-    data: { adapterConfig: { command: process.execPath, args: [fileURLToPath(fixturePath), role, JSON.stringify(agents)] } },
+    data: { adapterConfig: { command: process.execPath, args: [fileURLToPath(fixturePath), role, JSON.stringify(agents), f.issue.id] } },
   }).then(json)));
   await request.patch(f.url, { data: { assigneeAgentId: agents.PM } }).then(json);
   let child: { id: string; status: string } | undefined;
@@ -412,17 +413,21 @@ test("PM, Architect, Lead, Dev, Reviewer и QA выполняют маршрут
     expect.objectContaining({ body: "QA verified the correction.", authorAgentId: agents.QA }),
     expect.objectContaining({ body: "Lead accepted the verified child.", authorAgentId: agents.Lead }),
   ]));
-  await request.post(f.url + "/comments", { data: { body: "QA child completed. Continue." } }).then(json);
+  await request.post(f.url + "/comments", { data: { body: "QA child completed. Continue.", resume: true } }).then(json);
   await expect.poll(async () => (await request.get(f.url).then(json)).status, { timeout: 30_000 }).toBe("done");
   const plan = await request.get(f.url + "/documents/plan").then(json);
   const rootComments = await request.get(f.url + "/comments").then(json);
   expect(plan.body).toContain("maxRounds: 10\nstages: [Dev, Reviewer, QA]\nreturnTo: Lead");
   expect(rootComments).toEqual(expect.arrayContaining([
+    expect.objectContaining({ body: "Architect requested a QA acceptance criterion.", authorAgentId: agents.Architect }),
     expect.objectContaining({ body: `Approved revision ${plan.latestRevisionId}`, authorAgentId: agents.Architect }),
     expect.objectContaining({ body: "PM handed off the approved revision.", authorAgentId: agents.PM }),
     expect.objectContaining({ body: "PM delivered the result.", authorAgentId: agents.PM }),
   ]));
-  expect(await request.get(f.url + "/interactions").then(json)).toEqual([]);
+  expect(await request.get(f.url + "/interactions").then(json)).toEqual([
+    expect.objectContaining({ kind: "ask_user_questions", status: "answered", effectiveResolverPolicy: "not_creator",
+      addresseeAgentId: agents.PM }),
+  ]);
   expect(await request.get(`/api/issues/${child!.id}/interactions`).then(json)).toEqual([
     expect.objectContaining({ kind: "ask_user_questions", status: "answered", effectiveResolverPolicy: "not_creator",
       addresseeAgentId: agents.Lead }),

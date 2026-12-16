@@ -1,8 +1,7 @@
-const [role, agentJson] = process.argv.slice(2);
+const [role, agentJson, rootId] = process.argv.slice(2);
 const agents = JSON.parse(agentJson);
 const { PAPERCLIP_API_URL: base, PAPERCLIP_API_KEY: token, PAPERCLIP_RUN_ID: runId,
-  PAPERCLIP_TASK_ID: issueId, PAPERCLIP_COMPANY_ID: companyId, PAPERCLIP_AGENT_ID: agentId } = process.env;
-const issuePath = `/issues/${issueId}`;
+  PAPERCLIP_COMPANY_ID: companyId, PAPERCLIP_AGENT_ID: agentId } = process.env;
 
 async function api(path, method = "GET", data, headers = {}) {
   const response = await fetch(`${base}/api${path}`, {
@@ -15,7 +14,15 @@ async function api(path, method = "GET", data, headers = {}) {
   return body ? JSON.parse(body) : null;
 }
 
-const task = await api(issuePath);
+const issues = await api(`/companies/${companyId}/issues`);
+const root = issues.find((issue) => issue.id === rootId);
+const child = issues.find((issue) => issue.parentId === rootId);
+const childInteractions = role === "Lead" && child ? await api(`/issues/${child.id}/interactions`) : [];
+const addressed = childInteractions.some((entry) => entry.status === "pending" && entry.addresseeAgentId === agentId);
+const task = child && (child.assigneeAgentId === agentId || addressed) ? child : root;
+if (!task || task.status === "done") process.exit(0);
+const issueId = task.id;
+const issuePath = `/issues/${issueId}`;
 const comments = await api(issuePath + "/comments");
 const has = (author, body) => comments.some((comment) => comment.authorAgentId === agents[author] && comment.body === body);
 const update = (data) => api(issuePath, "PATCH", data);
@@ -32,7 +39,7 @@ if (task.assigneeAgentId !== agentId) {
   for (const entry of interactions) {
     if (entry.kind === "ask_user_questions" && entry.status === "pending" && entry.addresseeAgentId === agentId) {
       await api(issuePath + `/interactions/${entry.id}/respond`, "POST", {
-        answers: [{ questionId: "scope", selectedOptionIds: ["ok"] }],
+        answers: [{ questionId: "scope", optionIds: ["ok"] }],
       });
     }
   }
@@ -46,19 +53,30 @@ if (task.assigneeAgentId !== agentId) {
           chunks: [{ blocks: [{ type: "paragraph", blockId: "result", text: "QA verified the corrected work." }] }] },
       }, { "Idempotency-Key": "autopilot-final" });
       await update({ status: "done", comment: "PM delivered the result." });
-    } else if (has("Architect", `Approved revision ${(await getPlan()).latestRevisionId}`)) {
+    } else if (comments.some((comment) => comment.authorAgentId === agents.Architect)
+      && has("Architect", `Approved revision ${(await getPlan()).latestRevisionId}`)) {
       await assign("Lead", "PM handed off the approved revision.");
     } else {
+      const amended = has("Architect", "Architect requested a QA acceptance criterion.");
       const plan = "# Plan\n\n```yaml\nmaxRounds: 10\nstages: [Dev, Reviewer, QA]\nreturnTo: Lead\n```";
-      await api(issuePath + "/documents/plan", "PUT", { format: "markdown", body: plan });
+      const change = amended
+        ? { body: plan + "\n\nQA verifies the corrected work.", baseRevisionId: (await getPlan()).latestRevisionId }
+        : { body: plan };
+      await api(issuePath + "/documents/plan", "PUT", { format: "markdown", ...change });
       await assign("Architect", "PM requested review of the current plan.");
     }
   } else if (role === "Architect") {
     const plan = await getPlan();
-    await assign("PM", `Approved revision ${plan.latestRevisionId}`);
+    await assign("PM", plan.body.includes("QA verifies the corrected work.")
+      ? `Approved revision ${plan.latestRevisionId}`
+      : "Architect requested a QA acceptance criterion.");
   } else if (role === "Lead" && !task.parentId) {
     if (comments.some((comment) => comment.body === "QA child completed. Continue.")) {
-      await assign("PM", "QA confirmed the corrected work.");
+      const interactions = await api(issuePath + "/interactions");
+      if (interactions.length === 0) await question("PM", "Should the final report include the QA correction?");
+      else if (interactions.some((entry) => entry.status === "answered")) {
+        await assign("PM", "QA confirmed the corrected work.");
+      }
     } else if (!has("Lead", "Lead delegated implementation.")) {
       await api(`/companies/${companyId}/issues`, "POST", {
         title: "Implement and verify the change", parentId: issueId, assigneeAgentId: agents.Dev, status: "todo",
