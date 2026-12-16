@@ -1,10 +1,11 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
-import { runUsedConversationAdapter } from "./conversation-continuation.js";
+import { claimedAdapterType, runUsedConversationAdapter } from "./conversation-continuation.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
@@ -64,7 +65,8 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
         !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
-        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
+        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id)) &&
+        !await isLegacyPreDispatchCancellation(db, run, coordinators.some(row => row.runId === run.id))) return "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.
   for (const coordinator of abandoned) {
@@ -78,4 +80,39 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (!cleared) return "native_finalization_release_raced";
   }
   return null;
+}
+
+async function isLegacyPreDispatchCancellation(
+  db: Db,
+  run: typeof heartbeatRuns.$inferSelect,
+  hasCoordinator: boolean,
+): Promise<boolean> {
+  const repair = run.errorCode === "legacy_disposition_repair_suppressed" &&
+    ["Disposition repair suppressed: recorded_disposition", "Disposition repair suppressed: existing_execution"].includes(run.error ?? "") &&
+    run.runtimeModeResolvedAt !== null && run.usageJson?.accountingProviderWorkStarted === false &&
+    run.usageJson?.accountingReceiptReady === false && run.usageJson?.accountingReceiptSequence === 0;
+  const notInvokable = run.errorCode === "agent_not_invokable" &&
+    run.error === "Cancelled: agent not invokable at execution-start" &&
+    !run.runtimeModeResolvedAt && !run.logRef &&
+    run.usageJson?.accountingProviderWorkStarted == null && run.usageJson?.accountingReceiptReady == null &&
+    run.usageJson?.accountingReceiptSequence == null;
+  const profile = run.runnerProfileJson ?? {};
+  const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  const cancellation = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
+  if ((!repair && !notInvokable) || run.executionStage !== "settled" || !run.finishedAt ||
+      claimedAdapterType(run) !== "codex_local" || hasCoordinator || run.runnerInstanceId ||
+      (recovery?.providerWorkStarted != null && recovery.providerWorkStarted !== false) ||
+      (cancellation && cancellation.state !== "acknowledged") ||
+      run.retryOfRunId || run.processPid || run.processGroupId || run.processStartedAt ||
+      run.sessionIdAfter || run.nativeIssueId || run.nativeSessionId || run.logBytes || run.logSha256 ||
+      profile.nativeExecutionInput != null || profile.nativeWorkspaceSync != null || profile.remoteWorkspace != null ||
+      (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())) return false;
+  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate(),
+  )).limit(1);
+  if (event) return false;
+  const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id),
+  )).limit(1);
+  return !result;
 }
