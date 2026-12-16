@@ -282,12 +282,14 @@
       "operationIds": [
         "get_task_history",
         "report_progress",
-        "send_chat_message"
+        "send_chat_message",
+        "communication.submitReport",
+        "communication.reportStatus"
       ],
       "controlPlaneOperationIds": [
         "append_audit_record"
       ],
-      "realSurface": "issue comment list/get/create routes and own-agent chat messaging service",
+      "realSurface": "issue comment list/get/create routes, own-agent chat messaging, and run-bound structured report delivery",
       "mockStateDomains": [
         "task",
         "comments",
@@ -387,12 +389,13 @@
         "list_documents",
         "read_document",
         "list_document_revisions",
-        "write_document"
+        "write_document",
+        "communication.read"
       ],
       "controlPlaneOperationIds": [
         "append_audit_record"
       ],
-      "realSurface": "issue document list/read/upsert/revision/restore/lock/unlock/delete routes",
+      "realSurface": "issue document routes and run-bound communication policy and contract publication",
       "mockStateDomains": [
         "task",
         "documents",

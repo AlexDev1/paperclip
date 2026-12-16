@@ -35,6 +35,7 @@ export class ApiConnectionError extends Error {
 
 interface RequestOptions {
   ignoreNotFound?: boolean;
+  headers?: { "Idempotency-Key": string };
 }
 
 interface RecoverAuthInput {
@@ -70,6 +71,7 @@ export class PaperclipApiClient {
   post<T>(path: string, body?: unknown, opts?: RequestOptions): Promise<T | null> {
     return this.request<T>(path, {
       method: "POST",
+      headers: opts?.headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     }, opts);
   }

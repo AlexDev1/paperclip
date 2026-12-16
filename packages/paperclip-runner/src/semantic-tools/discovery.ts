@@ -20,6 +20,9 @@ export interface CapabilityDiscoveryResult {
 const MAX_DISCOVERY_RESULTS = 10;
 
 const NAMESPACE: Readonly<Record<CapabilitySemanticOperationId, string>> = Object.freeze({
+  "communication.read": "active_task",
+  "communication.submitReport": "active_task",
+  "communication.reportStatus": "active_task",
   set_task_title: "active_task",
   send_chat_message: "active_task",
   handoff_case: "delegation",

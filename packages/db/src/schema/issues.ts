@@ -22,7 +22,7 @@ import { heartbeatRuns } from "./heartbeat_runs.js";
 import { projectWorkspaces } from "./project_workspaces.js";
 import { executionWorkspaces } from "./execution_workspaces.js";
 import { channels } from "./channels.js";
-import type { IssueReviewPolicy, IssueScope, IssueUnblockDescriptor, SchemaBlock, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
+import type { CommunicationTaskPreferences, IssueReviewPolicy, IssueScope, IssueUnblockDescriptor, SchemaBlock, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
 
 export const issues = pgTable(
   "issues",
@@ -46,6 +46,7 @@ export const issues = pgTable(
     title: text("title").notNull(),
     titleNeedsGeneration: boolean("title_needs_generation").notNull().default(false),
     description: text("description"),
+    communicationPreferences: jsonb("communication_preferences").$type<CommunicationTaskPreferences>(),
     status: text("status").notNull().default("backlog"),
     scope: text("scope").$type<IssueScope>().notNull().default("board"),
     statusVersion: bigint("status_version", { mode: "number" }).notNull().default(0),

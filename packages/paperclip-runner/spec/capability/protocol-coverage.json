@@ -7,10 +7,70 @@
     "src/scenarios/scenario-plan.ts"
   ],
   "counts": {
-    "actions": 83,
+    "actions": 86,
     "legacyRequirements": 106
   },
   "actions": [
+    {
+      "id": "communication.read",
+      "ownership": "always_agent_tool",
+      "surfaces": [
+        "live",
+        "scenario"
+      ],
+      "legacyAliases": [],
+      "contractCase": "protocol-action:communication.read",
+      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::communication.read has a schema-valid canonical example and every declared projection",
+      "legacyBehavioralCases": [],
+      "deterministicCases": [
+        "protocol-action:communication.read"
+      ],
+      "legacyRequirementCases": [],
+      "deterministicOwners": [
+        "src/catalog/protocol-action-contracts.test.ts::communication.read has a schema-valid canonical example and every declared projection",
+        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
+      ]
+    },
+    {
+      "id": "communication.submitReport",
+      "ownership": "always_agent_tool",
+      "surfaces": [
+        "live",
+        "scenario"
+      ],
+      "legacyAliases": [],
+      "contractCase": "protocol-action:communication.submitReport",
+      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::communication.submitReport has a schema-valid canonical example and every declared projection",
+      "legacyBehavioralCases": [],
+      "deterministicCases": [
+        "protocol-action:communication.submitReport"
+      ],
+      "legacyRequirementCases": [],
+      "deterministicOwners": [
+        "src/catalog/protocol-action-contracts.test.ts::communication.submitReport has a schema-valid canonical example and every declared projection",
+        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
+      ]
+    },
+    {
+      "id": "communication.reportStatus",
+      "ownership": "always_agent_tool",
+      "surfaces": [
+        "live",
+        "scenario"
+      ],
+      "legacyAliases": [],
+      "contractCase": "protocol-action:communication.reportStatus",
+      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::communication.reportStatus has a schema-valid canonical example and every declared projection",
+      "legacyBehavioralCases": [],
+      "deterministicCases": [
+        "protocol-action:communication.reportStatus"
+      ],
+      "legacyRequirementCases": [],
+      "deterministicOwners": [
+        "src/catalog/protocol-action-contracts.test.ts::communication.reportStatus has a schema-valid canonical example and every declared projection",
+        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
+      ]
+    },
     {
       "id": "get_workspace",
       "ownership": "optional_agent_tool",

@@ -3,6 +3,7 @@ import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import request from "supertest";
 import {
   applyPendingMigrations,
   activityLog,
@@ -23,6 +24,7 @@ import {
   instanceSettings,
   issueRelations,
   issueThreadInteractions,
+  principalPermissionGrants,
   issues,
   projectWorkspaces,
   projects,
@@ -47,6 +49,7 @@ import { issueService } from "../services/issues.js";
 import * as productTelemetry from "../services/product-telemetry.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { agentService } from "../services/agents.js";
+import { boardSessionApp, seedBoardRouteFixture } from "./helpers/route-census-fixture.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -88,6 +91,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     await db.delete(instanceUserRoles);
     await db.delete(toolConnections);
     await db.delete(toolApplications);
+    await db.delete(principalPermissionGrants);
     await db.delete(companies);
     await db.delete(authUsers);
   });
@@ -3621,6 +3625,111 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     // The unparseable result degrades to null; the interaction still lists.
     expect(listed[0]?.result).toBeNull();
     expect(listed[0]?.status).toBe("cancelled");
+  });
+
+  it("lists confirmed legacy text questions with their neighbors over the board GET without mutating storage", async () => {
+    const fixture = await seedBoardRouteFixture(db, `Legacy question list ${randomUUID()}`, 0);
+    const { companyId, issue, userId } = fixture;
+    const legacyId = randomUUID();
+    const canonicalId = randomUUID();
+    const choiceId = randomUUID();
+    const confirmationId = randomUUID();
+    const terminalId = randomUUID();
+    const createdAt = new Date("2026-11-01T01:00:00.000Z");
+    const canonicalQuestionSet = {
+      schema: "paperclip.question_set.v1" as const,
+      questions: [{ id: "canonical-text", prompt: "What should change?", required: true, answerMode: "text" as const }],
+    };
+    const rows = await db.insert(issueThreadInteractions).values([
+      {
+        id: legacyId, companyId, issueId: issue.id, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: fixture.agent.id, addresseeAgentId: fixture.agent.id,
+        payload: { version: 1, questions: [{ id: "legacy-text", prompt: "What is the old value?", selectionMode: "single", required: true, allowOther: true, options: [] }] },
+        createdAt, updatedAt: createdAt,
+      },
+      {
+        id: canonicalId, companyId, issueId: issue.id, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: fixture.agent.id, addresseeAgentId: fixture.agent.id,
+        payload: { version: 1, questionSet: canonicalQuestionSet, questions: [{ id: "canonical-text", prompt: "What should change?", selectionMode: "single", required: true, allowOther: true, options: [] }] },
+        createdAt: new Date(createdAt.getTime() + 1), updatedAt: createdAt,
+      },
+      {
+        id: choiceId, companyId, issueId: issue.id, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: fixture.agent.id,
+        payload: { version: 1, questions: [{ id: "choice", prompt: "Choose?", selectionMode: "single", required: true, options: [{ id: "one", label: "One" }] }] },
+        createdAt: new Date(createdAt.getTime() + 2), updatedAt: createdAt,
+      },
+      {
+        id: confirmationId, companyId, issueId: issue.id, kind: "request_confirmation", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: fixture.agent.id,
+        payload: { version: 1, prompt: "Proceed?" }, createdAt: new Date(createdAt.getTime() + 3), updatedAt: createdAt,
+      },
+      {
+        id: terminalId, companyId, issueId: issue.id, kind: "request_confirmation", status: "accepted",
+        continuationPolicy: "none", createdByAgentId: fixture.agent.id,
+        payload: { version: 1, prompt: "Was it completed?" },
+        result: { version: 1, outcome: "accepted" }, resolvedAt: new Date(createdAt.getTime() + 4),
+        createdAt: new Date(createdAt.getTime() + 4), updatedAt: new Date(createdAt.getTime() + 4),
+      },
+    ]).returning();
+    const storedRowsBeforeGet = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id));
+    const app = boardSessionApp(db, () => userId);
+
+    const first = await request(app).get(`/api/issues/${issue.id}/interactions`);
+    if (first.status !== 200) throw new Error(`GET interactions failed (${first.status}): ${JSON.stringify(first.body)}`);
+    const pendingFilter = await request(app).get(`/api/issues/${issue.id}/interactions?status=pending`).expect(200);
+    expect(pendingFilter.body).toEqual(first.body);
+    expect(first.body.map((item: { id: string }) => item.id)).toEqual([legacyId, canonicalId, choiceId, confirmationId, terminalId]);
+    expect(first.body[0]).toMatchObject({
+      id: legacyId, status: "pending", createdByAgentId: fixture.agent.id, addresseeAgentId: fixture.agent.id,
+      payload: { questions: [{ id: "legacy-text", prompt: "What is the old value?", required: true,
+        options: [{ id: "paperclip_text_answer", freeText: true }] }] },
+    });
+    expect(first.body[0].payload).not.toHaveProperty("questionSet");
+    expect(first.body[1]).toMatchObject({
+      id: canonicalId,
+      payload: { questionSet: canonicalQuestionSet, questions: [{ id: "canonical-text", required: true,
+        options: [{ id: "paperclip_text_answer", freeText: true }] }] },
+    });
+    expect(first.body[2]).toMatchObject({ id: choiceId, payload: { questions: [{ options: [{ id: "one" }] }] } });
+    expect(first.body[3]).toMatchObject({ id: confirmationId, kind: "request_confirmation", status: "pending" });
+    expect(first.body[4]).toMatchObject({ id: terminalId, kind: "request_confirmation", status: "accepted", result: { version: 1, outcome: "accepted" } });
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id))).toEqual(storedRowsBeforeGet);
+    expect((await request(app).get(`/api/issues/${issue.id}/interactions`).expect(200)).body).toEqual(first.body);
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id))).toEqual(storedRowsBeforeGet);
+
+    await request(app).post(`/api/issues/${issue.id}/interactions`).send({
+      kind: "ask_user_questions",
+      payload: { version: 1, questions: [{ id: "empty", prompt: "Empty?", selectionMode: "single", options: [] }] },
+    }).expect(400);
+    await request(app).post(`/api/issues/${issue.id}/interactions`).send({
+      kind: "ask_user_questions",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "new-choice", prompt: "Choose?", required: true, answerMode: "single_select", options: [{ id: "yes", label: "Yes" }] }] },
+        questions: [{ id: "new-choice", prompt: "Choose?", selectionMode: "single", required: true, options: [{ id: "yes", label: "Yes" }] }] },
+    }).expect(201);
+    await request(app).post(`/api/issues/${issue.id}/interactions`).send({
+      kind: "ask_user_questions",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "new-text", prompt: "Tell us?", required: true, answerMode: "text" }] },
+        questions: [{ id: "new-text", prompt: "Tell us?", selectionMode: "single", required: true, allowOther: true, options: [{ id: "paperclip_text_answer", label: "Tell us?", freeText: true }] }] },
+    }).expect(201);
+    await request(app).get(`/api/issues/${randomUUID()}/interactions`).expect(404);
+    const foreign = await seedBoardRouteFixture(db, `Foreign legacy question list ${randomUUID()}`, 0);
+    await request(app).get(`/api/issues/${foreign.issue.id}/interactions`).expect(404);
+    expect(await interactionsSvc.listForIssue(issue.id)).toHaveLength(7);
+  });
+
+  const invalidLegacyPayloads: Array<[string, IssueThreadInteractionPayload]> = [
+    ["legacy without explicit allowOther", { version: 1, questions: [{ id: "q", prompt: "Q?", selectionMode: "single", options: [] }] }],
+    ["canonical question with a different id", { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "other", prompt: "Q?", required: true, answerMode: "text" }] }, questions: [{ id: "q", prompt: "Q?", selectionMode: "single", allowOther: true, options: [] }] }],
+    ["canonical select question", { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "q", prompt: "Q?", required: true, answerMode: "single_select", options: [{ id: "yes", label: "Yes" }] }] }, questions: [{ id: "q", prompt: "Q?", selectionMode: "single", allowOther: true, options: [] }] }],
+  ];
+
+  it.each(invalidLegacyPayloads)("keeps unconfirmed or invalid legacy text projections strict (%s)", async (_label, payload) => {
+    const { companyId, issueId } = await seedConfirmationIssue("Invalid legacy question projection");
+    await db.insert(issueThreadInteractions).values([{
+      companyId, issueId, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee", payload,
+    }]);
+    await expect(interactionsSvc.listForIssue(issueId)).rejects.toThrow();
   });
 
   it("reads an old authorization target and saves follow-up comments without resolving the request", async () => {

@@ -1,3 +1,6 @@
+import {
+  CommunicationFailure, communicationOperations, runCommunicationReportSchema, runCommunicationStatusSchema,
+} from "../../modules/communication/index.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -165,7 +168,20 @@ import { logger } from "../../middleware/logger.js";
 // Stay well inside the provider MCP client's five-minute request cutoff.
 const ARTIFACT_STORAGE_READ_TIMEOUT_MS = 60_000;
 const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable"]);
+const communicationToolNames = new Map([
+  ["communication.read", "communication_read"],
+  ["communication.submitReport", "communication_submit_report"],
+  ["communication.reportStatus", "communication_report_status"],
+]);
+const communicationOperationIds = new Map([...communicationToolNames].map(([operation, tool]) => [tool, operation]));
+
+function assertCommunicationConversationOwner(issue: typeof issues.$inferSelect, userId: string | null) {
+  if (issue.conversationUserId && issue.conversationUserId !== userId) {
+    throw forbidden("The conversation is unavailable to this run");
+  }
+}
 const IMPLEMENTED_OPERATIONS = new Set([
+  ...communicationToolNames.keys(),
   "send_chat_message",
   "submit_complaint", "submit_suggestion",
   "read_agent_instructions", "update_agent_instructions", "get_agent_instruction_history", "restore_agent_instructions",
@@ -457,7 +473,7 @@ export class PaperclipRunnerToolAuthority {
             (Boolean(this.binding.workspaceRoot) &&
               ((this.binding.executionTargetKind ?? "local") === "local" || Boolean(this.binding.readRemoteWorkspaceFile || this.binding.readRemoteTaskFile)))),
       ).map((descriptor) => ({
-        name: descriptor.operationId,
+        name: communicationToolNames.get(descriptor.operationId) ?? descriptor.operationId,
         description:
           descriptor.operationId === "register_deliverable"
             ? "Prepare one verified workspace file for Paperclip's final task or external-chat response. This records the attachment, work product, and explicit same-run selection; it does not confirm provider delivery."
@@ -514,10 +530,14 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
+    call = { ...call, tool: communicationOperationIds.get(call.tool) ?? call.tool };
     await this.#assertToolScope(call.tool);
     if (!this.binding.museRuntime) await this.binding.assertBridgeAuthority?.();
     const context = await this.#boundContext({ tool: call.tool });
     const { run } = context;
+    if (communicationToolNames.has(call.tool)) {
+      assertCommunicationConversationOwner(context.issue, run.responsibleUserId);
+    }
     if (call.tool === GENERATE_IMAGE) {
       const input = generateImageSchema.safeParse(call.arguments);
       const receipt = record(record(run.resultJson?.imageToolReceipts)[toolCallKey(call.callId)]);
@@ -697,6 +717,7 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
+    call = { ...call, tool: communicationOperationIds.get(call.tool) ?? call.tool };
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
@@ -936,6 +957,35 @@ export class PaperclipRunnerToolAuthority {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
     switch (call.tool) {
+      case "communication.read":
+      case "communication.reportStatus":
+      case "communication.submitReport": {
+        try {
+          assertCommunicationConversationOwner(context.issue, context.run.responsibleUserId);
+          const communication = communicationOperations(this.db);
+          if (call.tool === "communication.read") {
+            return boundedDocumentRead(call.tool, await communication.read(context.issue, context.actor.role));
+          }
+          if (call.tool === "communication.reportStatus") {
+            const report = await communication.status(context.issue, runCommunicationStatusSchema.parse(input).reportId);
+            const { fallbackMarkdown: _fallbackMarkdown, ...status } = report;
+            return status;
+          }
+          const command = runCommunicationReportSchema.parse(input);
+          return await this.#withMutationReceipt(call.tool, command.idempotencyKey, input, async (tx, locked) => {
+            assertCommunicationConversationOwner(locked.issue, locked.run.responsibleUserId);
+            if (!nativeToolAllowedInMode(call.tool, locked.issue.workMode)) {
+              throw forbidden("This communication operation is not available in the current work mode");
+            }
+            const service = communicationOperations(tx);
+            const actor = { type: "agent", id: locked.actor.id, runId: locked.run.id } as const;
+            return service.submitReport(locked.issue, locked.actor.role, actor, command);
+          });
+        } catch (error) {
+          if (error instanceof CommunicationFailure) return { outcome: "failed", code: error.code, message: error.message };
+          throw error;
+        }
+      }
       case "list_workflows":
       case "read_workflow":
       case "create_workflow":

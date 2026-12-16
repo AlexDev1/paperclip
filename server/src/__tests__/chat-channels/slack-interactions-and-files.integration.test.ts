@@ -586,11 +586,27 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       { authorType: "agent", authorizationReason: "paperclip_runner_protocol" },
     );
     expect(await readChatPublicationsByCommentId(approvalBookkeeping.id)).toHaveLength(0);
+    const { createCommunication, createCommunicationReports, reportSubject } = await import("../../modules/communication/index.js");
+    const { defaultCommunicationPolicy } = await import("@paperclipai/shared");
+    await createCommunication(db).savePolicy({
+      companyId: fixture.companyId, scope: { type: "company", id: fixture.companyId }, baseRevision: 0,
+      policy: { ...defaultCommunicationPolicy, mode: "enforce" }, dictionary: [], actor: { type: "user", id: "owner-user" },
+    });
+    const [boundIssue] = await db.select().from(issues).where(eq(issues.id, conversation.issueId));
+    const body = "Channel created.\n\nRisk: rollout approval is pending.\n\n" +
+      "[Private report](/api/issues/private/reports) https://paperclip.example/export?token=secret\n\n" + "Setup evidence. ".repeat(270);
     const approvalFinal = await issueService(db).addComment(
-      conversation.issueId, "Channel created", { agentId: fixture.assignedAgentId, runId: continuationRunId },
+      conversation.issueId, body, { agentId: fixture.assignedAgentId, runId: continuationRunId },
       { authorType: "agent", authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON },
     );
-    expect(await readChatPublicationsByCommentId(approvalFinal.id)).toHaveLength(1);
+    const publications = await readChatPublicationsByCommentId(approvalFinal.id);
+    expect(publications).toHaveLength(1);
+    expect(publications[0].payload.text).toContain("Channel created. Risk: rollout approval is pending.");
+    expect(publications[0].payload.text).not.toMatch(/Setup evidence|https:|\/api\/|secret/u);
+    expect(Array.from(publications[0].payload.text).length).toBeLessThanOrEqual(700);
+    expect(await createCommunicationReports(db).list(reportSubject(boundIssue))).toEqual([
+      expect.objectContaining({ state: "queued", logicalResponseId: `chat-response-${approvalFinal.id}` }),
+    ]);
     await expect(resolveChatRunPresentationAuthorizationReason(db, { ...presentation, companyId: randomUUID() })).resolves.toBe("internal_agent_write");
     await db.update(agentWakeupRequests).set({ payload: { ...approvalWake.mock.calls[0][1].payload, sourceRunId: randomUUID() } }).where(eq(agentWakeupRequests.runId, continuationRunId));
     await expect(resolveChatRunPresentationAuthorizationReason(db, presentation)).resolves.toBe("internal_agent_write");
