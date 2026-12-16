@@ -257,7 +257,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     const budgets = budgetService(db);
     await budgets.upsertPolicy(first.companyId, { ...amounts, amount: 1 }, null);
 
-    const addRun = (fixture: typeof first, agentId = fixture.agentId) => db.insert(heartbeatRuns)
+    const addRun = (fixture: typeof first, agentId: string = fixture.agentId) => db.insert(heartbeatRuns)
       .values({ companyId: fixture.companyId, agentId, status: "queued", invocationSource: "on_demand", triggerDetail: "manual" })
       .returning().then(([run]) => run);
     const [otherAgent] = await db.insert(agents).values({
