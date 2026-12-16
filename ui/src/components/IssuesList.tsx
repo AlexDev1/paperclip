@@ -1,3 +1,4 @@
+import { issuePriorityLabels } from "../lib/issue-priority-labels";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
@@ -1404,7 +1405,7 @@ function StreamlinedIssuesList({
       const groups = groupBy(filtered, (i) => i.priority);
       return issuePriorityOrder
         .filter((p) => groups[p]?.length)
-        .map((p) => ({ key: p, label: issueFilterLabel(p), items: groups[p]! }));
+        .map((p) => ({ key: p, label: issuePriorityLabels[p], items: groups[p]! }));
     }
     if (viewState.groupBy === "workspace") {
       const groups = groupBy(

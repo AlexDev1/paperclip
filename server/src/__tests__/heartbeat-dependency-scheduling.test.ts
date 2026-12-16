@@ -631,7 +631,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       .where(eq(heartbeatRuns.id, activeRunId));
   });
 
-  it("honors maxConcurrentRuns 1 by leaving a second assignment wake queued", async () => {
+  it("leaves a critical assignment queued while a medium assignment occupies the only slot", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const firstIssueId = randomUUID();
@@ -684,7 +684,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
         companyId,
         title: "First assignment",
         status: "todo",
-        priority: "high",
+        priority: "medium",
         assigneeAgentId: agentId,
         responsibleUserId: "responsible-user",
       },
@@ -693,7 +693,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
         companyId,
         title: "Second assignment",
         status: "todo",
-        priority: "high",
+        priority: "critical",
         assigneeAgentId: agentId,
         responsibleUserId: "responsible-user",
       },
@@ -752,6 +752,9 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
         .where(eq(heartbeatRuns.id, secondWake!.id))
         .then((rows) => rows[0] ?? null);
       expect(secondRunWhileFirstRunning?.status).toBe("queued");
+      const [firstRunWhileSecondQueued] = await db.select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, firstWake!.id));
+      expect(firstRunWhileSecondQueued?.status).toBe("running");
       expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
 
       finishFirstRun();

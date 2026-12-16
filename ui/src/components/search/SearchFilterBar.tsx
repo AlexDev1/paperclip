@@ -1,3 +1,4 @@
+import { issuePriorityLabels } from "../../lib/issue-priority-labels";
 import { useMemo } from "react";
 import { User, UserX } from "lucide-react";
 import {
@@ -81,8 +82,8 @@ export function buildSearchFilterOptions({
 
   const priority: FilterMenuOption[] = ISSUE_PRIORITIES.map((value) => ({
     value,
-    label: humanize(value),
-    icon: <PriorityIcon priority={value} />,
+    label: issuePriorityLabels[value],
+    icon: <PriorityIcon priority={value} decorative />,
     count: count(counts?.priority as Record<string, number> | undefined, value),
   }));
 

@@ -1,6 +1,7 @@
+import { SHOW_TASK_PRIORITY_UI } from "@/lib/ui-flags";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } from "@/lib/task-list";
+import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListOrder } from "@/lib/task-list";
 import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -106,8 +107,15 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     }, { replace: true });
   }, [identitySettled, urlView, view, setParams]);
   const sort = readTaskListSortParams(params);
+  const groupByPriority = SHOW_TASK_PRIORITY_UI && params.get("groupBy") === "priority";
+  const setGroupByPriority = (enabled: boolean) => setParams(current => {
+    const next = new URLSearchParams(current);
+    if (enabled) next.set("groupBy", "priority");
+    else next.delete("groupBy");
+    return next;
+  }, { replace: true });
   const includeBlockedBy = sort?.column === "workflow";
-  const setSort = (nextSort: TaskListSort | undefined) => setParams(current => {
+  const setSort = (nextSort: TaskListOrder | undefined) => setParams(current => {
     const next = new URLSearchParams(current);
     if (nextSort) {
       const sharedSort = taskListOrderToIssueSort(nextSort);
@@ -350,6 +358,12 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     <TaskListToolbar view={view} onViewChange={setView} viewControl={viewControl}
       query={collection.query} onQueryChange={collection.setQuery} layout={collection.layout} onLayoutChange={collection.setLayout}
       allExpanded={collection.allExpanded} onToggleExpanded={collection.toggleExpanded} onNewTask={() => openNewIssue()}
+      priorityView={SHOW_TASK_PRIORITY_UI ? {
+        sorted: sort?.column === "priority",
+        grouped: groupByPriority,
+        onSortChange: (enabled) => setSort(enabled ? { column: "priority", direction: "ascending" } : undefined),
+        onGroupChange: setGroupByPriority,
+      } : undefined}
       filters={{ enableRoutineTasksFilter: true, state: collection.filters, onChange: updateFilters, activeFilterCount: collection.activeFilterCount,
         agents: agents.data ?? [], projects: projects.data ?? [], labels: labels.data ?? [], currentUserId: userId, creators: collection.creators }} />
     {error ? <div role="alert" className="flex items-center gap-2 text-sm text-destructive"><span>{error instanceof Error ? error.message : "Could not load tasks"}</span><Button variant="outline" size="sm" onClick={retry}>Retry</Button></div> : null}
@@ -359,7 +373,9 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
         items={(needsAttention ? collection.matchingItems : collection.visibleItems).map(enrichItem)} allItems={collection.companyItems.map(enrichItem)}
         preferenceLocation={userId ? { companyId, collectionKey: `coordinator-tasks:${userId}` } : undefined}
         collectionKey={JSON.stringify([companyId, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, collection.view, archivedView, collection.filters])}
-        sort={sort} onSortChange={setSort} preloadCompanyId={collection.layout === "list" ? companyId : null}
+        sort={sort} onSortChange={setSort} groupBy={groupByPriority ? "priority" : "none"}
+        onCreateInPriority={(priority) => openNewIssue({ priority })}
+        preloadCompanyId={collection.layout === "list" ? companyId : null}
         getArchiveAction={getArchiveAction} issueLinkState={issueLinkState} collapsedIds={collection.collapsedIds} onCollapsedIdsChange={collection.setCollapsedIds} /> : empty}</div>
       {collection.layout === "board" ? collection.matchingItems.length
         ? <KanbanBoard showOverflowFades issues={collection.matchingItems.map(item => enrichIssueRow(item.issue))} agents={agents.data} onUpdateIssue={(id, data) => update.mutate({ id, data })} /> : empty : null}

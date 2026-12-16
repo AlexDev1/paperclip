@@ -1,3 +1,5 @@
+import { PriorityIcon } from "./PriorityIcon";
+import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { useState, type CSSProperties, type ReactNode } from "react";
 import type { ExternalObjectSummary, Issue, IssueRecoveryAction } from "@paperclipai/shared";
@@ -191,6 +193,7 @@ export function IssueRow({
   const { hoveredCell, onMouseMove: handleCellHover, clearHoveredCell } = useCellMarqueeHover();
   const [titleFocused, setTitleFocused] = useState(false);
 
+  const priority = SHOW_TASK_PRIORITY_UI && <PriorityIcon priority={issue.priority} />;
   const issuePathId = issue.identifier ?? issue.id;
   const identifier = issue.identifier ?? issue.id.slice(0, 8);
   const isUnread = unreadState === "visible" || unreadState === "fading";
@@ -386,7 +389,7 @@ export function IssueRow({
             {refreshed ? (
               <span data-slot="task-row-leading-control">{leadingControl}</span>
             ) : leadingControl}
-            {refreshed && columnValues && !visibleColumns.includes("task") ? null : status}
+            {refreshed && columnValues && !visibleColumns.includes("task") ? null : <>{status}{priority}</>}
             {parkedBlockerIndicator}
           </span>
 
@@ -522,6 +525,7 @@ export function IssueRow({
       </Link>
       <span className="flex shrink-0 items-center gap-1 pt-px sm:hidden">
         {mobileLeading ?? <StatusIcon {...taskStatusIconProps(issue)} size="md" className={selectedStatusClass} />}
+        {priority}
         {parkedBlockerIndicator}
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1 sm:contents">
@@ -603,6 +607,7 @@ export function IssueRow({
               {parkedBlockerIndicator}
             </>
           )}
+          {SHOW_TASK_PRIORITY_UI && <span className="hidden shrink-0 sm:inline-flex">{priority}</span>}
           {mobileMeta ? (
             <>
               <span className="text-xs text-muted-foreground sm:hidden" aria-hidden="true">

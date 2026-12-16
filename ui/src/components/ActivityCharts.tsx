@@ -1,3 +1,4 @@
+import { issuePriorityLabels } from "../lib/issue-priority-labels";
 import type { DashboardRunActivityDay, HeartbeatRun } from "@paperclipai/shared";
 
 /* ---- Utilities ---- */
@@ -202,7 +203,7 @@ export function PriorityChart({ issues }: { issues: { priority: string; createdA
               {total > 0 ? (
                 <div className="flex flex-col-reverse gap-px overflow-hidden" style={{ height: `${heightPct}%`, minHeight: 2 }}>
                   {priorityOrder.map(p => entry[p] > 0 ? (
-                    <div key={p} style={{ flex: entry[p], backgroundColor: priorityColors[p] }} />
+                    <div key={p} title={`${issuePriorityLabels[p]}: ${entry[p]}`} style={{ flex: entry[p], backgroundColor: priorityColors[p] }} />
                   ) : null)}
                 </div>
               ) : (
@@ -213,7 +214,7 @@ export function PriorityChart({ issues }: { issues: { priority: string; createdA
         })}
       </div>
       <DateLabels days={days} />
-      <ChartLegend items={priorityOrder.map(p => ({ color: priorityColors[p], label: p.charAt(0).toUpperCase() + p.slice(1) }))} />
+      <ChartLegend items={priorityOrder.map(p => ({ color: priorityColors[p], label: issuePriorityLabels[p] }))} />
     </div>
   );
 }

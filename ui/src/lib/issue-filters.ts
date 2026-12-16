@@ -1,4 +1,4 @@
-import { isAgentCreatedIssue, type ExternalObjectSummary, type Issue } from "@paperclipai/shared";
+import { ISSUE_PRIORITIES, isAgentCreatedIssue, type ExternalObjectSummary, type Issue } from "@paperclipai/shared";
 
 export type IssueFilterWorkspaceLookup = {
   mode?: string | null;
@@ -227,7 +227,7 @@ export function externalObjectFilterLabel(value: string): string {
 }
 
 export const issueStatusOrder = ["in_progress", "monitoring", "todo", "backlog", "in_review", "blocked", "done", "cancelled"];
-export const issuePriorityOrder = ["critical", "high", "medium", "low"];
+export const issuePriorityOrder = ISSUE_PRIORITIES;
 
 export const issueQuickFilterPresets = [
   { label: "All", statuses: [] as string[] },

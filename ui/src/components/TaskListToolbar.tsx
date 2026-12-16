@@ -1,15 +1,15 @@
 import type { ComponentProps, ReactNode, Ref } from "react";
-import { ChevronDown, CirclePlus, Columns3, List, ListTree } from "lucide-react";
+import { ChevronDown, CirclePlus, Columns3, Layers, List, ListTree } from "lucide-react";
 import { IssueFiltersPopover } from "./IssueFiltersPopover";
 import { Button } from "./ui/button";
 import { ToolbarSearch } from "./ToolbarSearch";
 import { FlyoutHeader, FlyoutOptions } from "./ui/flyout";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "./ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { taskListViews as views, type TaskListView } from "@/lib/task-list-views";
 
 /** Canonical proposed task toolbar; review under Components / Toolbars / Tasks. */
-export function TaskListToolbar({ view, onViewChange, viewOptions = views, viewControl, query, onQueryChange, searchRef, layout, onLayoutChange, allExpanded, onToggleExpanded, onNewTask, filters }: {
+export function TaskListToolbar({ view, onViewChange, viewOptions = views, viewControl, query, onQueryChange, searchRef, layout, onLayoutChange, allExpanded, onToggleExpanded, onNewTask, priorityView, filters }: {
   view: TaskListView;
   onViewChange: (view: TaskListView) => void;
   viewOptions?: readonly { value: TaskListView; label: string }[];
@@ -22,6 +22,12 @@ export function TaskListToolbar({ view, onViewChange, viewOptions = views, viewC
   allExpanded: boolean;
   onToggleExpanded: () => void;
   onNewTask: () => void;
+  priorityView?: {
+    sorted: boolean;
+    grouped: boolean;
+    onSortChange: (enabled: boolean) => void;
+    onGroupChange: (enabled: boolean) => void;
+  };
   filters: ComponentProps<typeof IssueFiltersPopover>;
 }) {
   return (
@@ -43,6 +49,17 @@ export function TaskListToolbar({ view, onViewChange, viewOptions = views, viewC
       </div>
       <div className="design-toolbar-actions">
         <Tooltip><TooltipTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" disabled={layout !== "list"} aria-label={allExpanded ? "Collapse all tasks" : "Expand all tasks"} onClick={onToggleExpanded}><ListTree aria-hidden /></Button></TooltipTrigger><TooltipContent>{allExpanded ? "Collapse all tasks" : "Expand all tasks"}</TooltipContent></Tooltip>
+        {priorityView && layout === "list" && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" className="design-toolbar-button design-toolbar-icon" aria-label="Priority view"><Layers aria-hidden /></Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuCheckboxItem checked={priorityView.sorted} onCheckedChange={priorityView.onSortChange}>Sort by priority</DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem checked={priorityView.grouped} onCheckedChange={priorityView.onGroupChange}>Group by priority</DropdownMenuCheckboxItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
         <div className="design-toolbar-filter"><IssueFiltersPopover {...filters} presentation="refreshed" buttonVariant="outline" iconOnly enableExternalObjectFilters={false} /></div>
         <Button className="design-toolbar-button design-new-task" onClick={onNewTask}><CirclePlus aria-hidden />New Task</Button>
       </div>
