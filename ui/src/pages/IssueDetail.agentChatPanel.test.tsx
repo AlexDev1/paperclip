@@ -107,6 +107,9 @@ const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
   coordinator: false,
   liveRuns: [] as Array<Record<string, unknown>>,
+  liveRunsAfterCommentSave: null as Array<Record<string, unknown>> | null,
+  savedIssueId: null as string | null,
+  requireSavedIssueForLiveRuns: false,
   cancelledRunIds: [] as string[],
   postCommentDelay: null as (() => Promise<void>) | null,
 }));
@@ -233,10 +236,11 @@ function installMockFetch() {
     if (method === "POST" && /^\/api\/issues\/[^/]+\/comments$/.test(pathname)) {
       const parsed = typeof init?.body === "string" ? JSON.parse(init.body) as { body?: string; clientRequestId?: string } : {};
       if (testState.postCommentDelay) await testState.postCommentDelay();
+      const issueId = pathname.split("/")[3]!;
       return json({
         id: "33333333-3333-4333-8333-333333333333",
         companyId: COMPANY_ID,
-        issueId: (testState.issue ?? BASE_ISSUE).id,
+        issueId,
         authorType: "user",
         authorAgentId: null,
         authorUserId: "user-1",
@@ -262,6 +266,11 @@ function installMockFetch() {
       });
     }
     if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
+      if (method !== "GET") return json([]);
+      const issueId = pathname.split("/")[3]!;
+      if (testState.requireSavedIssueForLiveRuns && (issueId !== CHAT_ISSUE.id || testState.savedIssueId !== issueId)) {
+        return json([]);
+      }
       return json(testState.liveRuns);
     }
 
@@ -271,6 +280,9 @@ function installMockFetch() {
         user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null },
         sentryDsn: null,
       });
+    }
+    if (pathname === "/api/health") {
+      return json({ status: "ok", deploymentMode: "local_trusted" });
     }
     if (pathname === "/api/instance/settings/experimental") {
       return json({ enableStreamlinedUi: true, enableAgentChat: true });
@@ -335,6 +347,9 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.issue = BASE_ISSUE;
     testState.coordinator = false;
     testState.liveRuns = [];
+    testState.liveRunsAfterCommentSave = null;
+    testState.savedIssueId = null;
+    testState.requireSavedIssueForLiveRuns = false;
     testState.cancelledRunIds = [];
     testState.postCommentDelay = null;
     localStorage.clear();
@@ -519,12 +534,60 @@ describe("AgentChat desktop side panel toggle", () => {
   it("stops the first message of an unsaved draft agent chat using the persisted issue id rather than chat:<agentId>", async () => {
     let releaseCommentPost!: () => void;
     testState.issue = CHAT_ISSUE;
+    testState.requireSavedIssueForLiveRuns = true;
     testState.postCommentDelay = () => new Promise<void>((resolve) => { releaseCommentPost = resolve; });
-    const requestedUrls: string[] = [];
+    testState.liveRunsAfterCommentSave = [{
+      id: "run-draft-booting-1",
+      status: "queued",
+      runtimeMode: "legacy",
+      invocationSource: "assignment",
+      triggerDetail: null,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-04T15:00:00Z",
+      agentId: AGENT.id,
+      agentName: AGENT.name,
+      adapterType: AGENT.adapterType,
+    }];
+    type ApiExchange = {
+      requestIndex: number;
+      method: string;
+      path: string;
+      rawPath: string;
+      responseIndex?: number;
+      status?: number;
+      body?: unknown;
+    };
+    const exchanges: ApiExchange[] = [];
+    let sequence = 0;
     const wrappedFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requestedUrls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-      return wrappedFetch(input, init);
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      const rawPath = new URL(rawUrl, "http://localhost").pathname;
+      const path = decodeURIComponent(rawPath);
+      const exchange: ApiExchange | null = path.startsWith("/api/")
+        ? { requestIndex: sequence++, method, path, rawPath }
+        : null;
+      if (exchange) exchanges.push(exchange);
+      const response = await wrappedFetch(input, init);
+      if (exchange) {
+        let body: unknown;
+        try { body = await response.clone().json(); } catch { body = undefined; }
+        exchange.responseIndex = sequence++;
+        exchange.status = response.status;
+        exchange.body = body;
+        if (method === "POST" && path === `/api/issues/${CHAT_ISSUE.id}/comments`
+          && response.status >= 200 && response.status < 300
+          && typeof body === "object" && body !== null && "issueId" in body
+          && body.issueId === CHAT_ISSUE.id) {
+          // Publish the run only after the successful save response has been recorded.
+          testState.savedIssueId = CHAT_ISSUE.id;
+          testState.liveRuns = testState.liveRunsAfterCommentSave ?? [];
+          testState.liveRunsAfterCommentSave = null;
+        }
+      }
+      return response;
     }) as typeof fetch;
 
     // Render an unsaved draft conversation (issue=null => agentChatDraft with id="chat:<agentId>").
@@ -547,23 +610,135 @@ describe("AgentChat desktop side panel toggle", () => {
     await act(async () => {
       stop!.click();
     });
-    testState.liveRuns = [{
-      id: "run-draft-booting-1",
-      status: "queued",
-      runtimeMode: "legacy",
-      invocationSource: "assignment",
-      triggerDetail: null,
-      startedAt: null,
-      finishedAt: null,
-      createdAt: "2026-12-04T15:00:00Z",
-      agentId: AGENT.id,
-      agentName: AGENT.name,
-      adapterType: AGENT.adapterType,
-    }];
+    expect(exchanges.filter((exchange) => exchange.path.endsWith("/cancel"))).toEqual([]);
     await act(async () => { releaseCommentPost(); });
     await flush();
     expect(testState.cancelledRunIds).toEqual(["run-draft-booting-1"]);
-    expect(requestedUrls.some((url) => url.includes(`/api/issues/${CHAT_ISSUE.id}/live-runs`))).toBe(true);
-    expect(requestedUrls.some((url) => url.includes("/api/issues/chat:"))).toBe(false);
+
+    const commentPath = `/api/issues/${CHAT_ISSUE.id}/comments`;
+    const liveRunsPath = `/api/issues/${CHAT_ISSUE.id}/live-runs`;
+    const cancelPath = "/api/heartbeat-runs/run-draft-booting-1/cancel";
+    const runId = "run-draft-booting-1";
+    const hasRunId = (body: unknown): boolean => Array.isArray(body)
+      && body.some((run) => typeof run === "object" && run !== null && "id" in run && run.id === runId);
+    const assertDraftStopProtocol = (journal: ApiExchange[]) => {
+      const commentSave = journal.find((exchange) => exchange.method === "POST" && exchange.path === commentPath
+        && exchange.status !== undefined && exchange.status >= 200 && exchange.status < 300
+        && typeof exchange.body === "object" && exchange.body !== null && "issueId" in exchange.body
+        && exchange.body.issueId === CHAT_ISSUE.id);
+      expect(commentSave).toBeDefined();
+      expect(commentSave?.responseIndex).toBeGreaterThan(commentSave?.requestIndex ?? Number.POSITIVE_INFINITY);
+
+      const syntheticSegments = journal.flatMap((exchange) => exchange.path.startsWith("/api/")
+        ? exchange.path.split("/").filter((segment) => segment.startsWith("chat:"))
+        : []);
+      expect(syntheticSegments).toEqual([]);
+
+      const nonCancelTopLevelRunIds = journal.filter((exchange) => !(exchange.method === "POST" && exchange.path === cancelPath)
+        && typeof exchange.body === "object" && exchange.body !== null && !Array.isArray(exchange.body)
+        && "id" in exchange.body && exchange.body.id === runId);
+      expect(nonCancelTopLevelRunIds).toEqual([]);
+
+      const issueLiveRuns = journal.filter((exchange) => /^\/api\/issues\/[^/]+\/live-runs$/.test(exchange.path));
+      expect(issueLiveRuns.every((exchange) => exchange.method === "GET" && exchange.path === liveRunsPath)).toBe(true);
+      const issuedRunResponses = journal.filter((exchange) => hasRunId(exchange.body) && exchange.path !== cancelPath);
+      expect(issuedRunResponses.length).toBeGreaterThan(0);
+      for (const exchange of issuedRunResponses) {
+        expect(exchange.method).toBe("GET");
+        expect(exchange.path).toBe(liveRunsPath);
+        expect(exchange.status).toBe(200);
+        expect(exchange.responseIndex).toBeGreaterThan(exchange.requestIndex);
+        expect(exchange.requestIndex).toBeGreaterThan(commentSave?.responseIndex ?? Number.POSITIVE_INFINITY);
+      }
+
+      const cancelRequests = journal.filter((exchange) => /^\/api\/heartbeat-runs\/[^/]+\/cancel$/.test(exchange.path));
+      expect(cancelRequests).toHaveLength(1);
+      expect(cancelRequests[0]).toMatchObject({ method: "POST", path: cancelPath });
+      expect(cancelRequests[0]?.requestIndex).toBeGreaterThan(Math.min(...issuedRunResponses.map((exchange) => exchange.responseIndex ?? Number.POSITIVE_INFINITY)));
+      expect(cancelRequests[0]?.status).toBe(200);
+      expect(cancelRequests[0]?.body).toMatchObject({ id: runId, status: "cancelled" });
+    };
+
+    assertDraftStopProtocol(exchanges);
+    const savedComment = exchanges.find((exchange) => exchange.method === "POST" && exchange.path === commentPath && exchange.status === 200)!;
+    const runResponse = exchanges.find((exchange) => exchange.method === "GET" && exchange.path === liveRunsPath && hasRunId(exchange.body))!;
+    const rejectControlProbe = (name: string, probe: ApiExchange) => {
+      expect(() => assertDraftStopProtocol([...exchanges, probe]), name).toThrow();
+    };
+    rejectControlProbe("reject an early top-level active-run object with the target ID despite later valid GET and cancel", {
+      requestIndex: savedComment.responseIndex! - 2,
+      responseIndex: savedComment.responseIndex! - 1,
+      method: "GET",
+      path: `/api/issues/${CHAT_ISSUE.id}/active-run`,
+      rawPath: `/api/issues/${CHAT_ISSUE.id}/active-run`,
+      status: 200,
+      body: { id: runId },
+    });
+    rejectControlProbe("reject an early GET that returns the run, despite later valid GET and cancel", {
+      requestIndex: savedComment.responseIndex! - 2,
+      responseIndex: savedComment.responseIndex! - 1,
+      method: "GET",
+      path: liveRunsPath,
+      rawPath: liveRunsPath,
+      status: 200,
+      body: [{ id: runId }],
+    });
+    rejectControlProbe("reject a POST that returns the run, despite later valid GET and cancel", {
+      requestIndex: savedComment.responseIndex! + 0.25,
+      responseIndex: savedComment.responseIndex! + 0.5,
+      method: "POST",
+      path: liveRunsPath,
+      rawPath: liveRunsPath,
+      status: 200,
+      body: [{ id: runId }],
+    });
+    const twoGetJournal = exchanges.map((exchange) => ({
+      ...exchange,
+      requestIndex: exchange.requestIndex * 3,
+      responseIndex: exchange.responseIndex === undefined ? undefined : exchange.responseIndex * 3,
+    }));
+    twoGetJournal.push({
+      ...runResponse,
+      requestIndex: runResponse.responseIndex! * 3 + 1,
+      responseIndex: runResponse.responseIndex! * 3 + 2,
+    });
+    assertDraftStopProtocol(twoGetJournal);
+    const issuingGets = twoGetJournal.filter((exchange) => exchange.method === "GET"
+      && exchange.path === liveRunsPath && hasRunId(exchange.body));
+    expect(issuingGets.length).toBeGreaterThanOrEqual(2);
+    expect(() => assertDraftStopProtocol(twoGetJournal.map((exchange) => exchange.method === "GET"
+      && exchange.path === liveRunsPath && hasRunId(exchange.body)
+      ? { ...exchange, body: [{ id: "run-other", note: runId }] }
+      : exchange)), "reject when every issuing GET puts the target only in an unrelated field").toThrow();
+    rejectControlProbe("reject a raw synthetic ID for another agent", {
+      requestIndex: runResponse.requestIndex - 2,
+      method: "GET",
+      path: "/api/issues/chat:other/comments",
+      rawPath: "/api/issues/chat:other/comments",
+    });
+    rejectControlProbe("reject an encoded synthetic ID for another agent", {
+      requestIndex: runResponse.requestIndex - 2,
+      method: "GET",
+      path: decodeURIComponent("/api/issues/chat%3Aother/comments"),
+      rawPath: "/api/issues/chat%3Aother/comments",
+    });
+    rejectControlProbe("reject a different issue ID", {
+      requestIndex: runResponse.requestIndex - 2,
+      method: "GET",
+      path: "/api/issues/33333333-3333-4333-8333-333333333333/live-runs",
+      rawPath: "/api/issues/33333333-3333-4333-8333-333333333333/live-runs",
+    });
+    rejectControlProbe("reject a repeated cancellation", {
+      requestIndex: exchanges.find((exchange) => exchange.path === cancelPath)!.requestIndex + 0.25,
+      method: "POST",
+      path: cancelPath,
+      rawPath: cancelPath,
+      status: 200,
+      body: { id: runId, status: "cancelled" },
+    });
+    const successfulCancel = exchanges.find((exchange) => exchange.path === cancelPath)!;
+    expect(() => assertDraftStopProtocol(exchanges.map((exchange) => exchange === successfulCancel
+      ? { ...exchange, path: "/api/heartbeat-runs/run-other/cancel", rawPath: "/api/heartbeat-runs/run-other/cancel", body: { id: "run-other", status: "cancelled" } }
+      : exchange)), "reject cancellation of another run").toThrow();
   });
 });
