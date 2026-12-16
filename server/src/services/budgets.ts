@@ -474,7 +474,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         pausedAt: null,
         updatedAt: now,
       })
-      .where(and(eq(companies.id, policy.scopeId), eq(companies.status, "paused"), eq(companies.pauseReason, "budget")));
+      .where(and(eq(companies.id, policy.scopeId), eq(companies.status, "paused"), eq(companies.pauseReason, "budget"), isNull(companies.stoppedAt)));
   }
 
   async function getPolicyRow(policyId: string) {

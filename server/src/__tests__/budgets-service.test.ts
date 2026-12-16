@@ -271,6 +271,8 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     expect(outcomes.find(Boolean)).toMatch(/Attempted-run limit reached/);
     expect(await Promise.all(runs.map(invoke))).toEqual(outcomes);
     expect(await invoke(await addRun(second))).toBeNull();
+    expect(await db.select().from(budgetRunAttempts).where(eq(budgetRunAttempts.companyId, second.companyId)))
+      .toHaveLength(0);
 
     const attemptView = (await budgets.overview(first.companyId)).policies.find(policy => policy.metric === "attempted_runs");
     expect(attemptView).toMatchObject({ observedAmount: 1, windowKind: "rolling_24h" });

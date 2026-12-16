@@ -70,3 +70,5 @@ export const updateCompanyBrandingSchema = z
   );
 
 export type UpdateCompanyBranding = z.infer<typeof updateCompanyBrandingSchema>;
+
+export const companyEmergencyStopSchema = z.object({ reason: z.string().trim().min(1).max(500) });

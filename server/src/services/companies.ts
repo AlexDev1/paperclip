@@ -25,7 +25,7 @@ import {
   heartbeatRuns,
   costEvents,
 } from "@paperclipai/db";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -122,6 +122,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     status: companies.status,
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
+    stoppedAt: companies.stoppedAt,
     issuePrefix: companies.issuePrefix,
     issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
@@ -325,6 +326,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         if (!existing) return null;
 
         const { logoAssetId, ...companyPatch } = data;
+        if (existing.stoppedAt && companyPatch.status === "active") throw conflict("Use Resume to clear the company Stop");
+        if (existing.stoppedAt && companyPatch.status === "paused") companyPatch.stopRestoresActive = false;
+
         const willReactivate = existing.status !== "active" && companyPatch.status === "active";
         const willArchive = existing.status !== "archived" && companyPatch.status === "archived";
 

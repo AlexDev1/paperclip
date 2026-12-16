@@ -374,3 +374,21 @@ Keep harness and provider rules in services. Supply external work through the
 worker driver. Report completion only after that work is complete.
 Add a test for a failed or repeated operation. Run `pnpm check:module-boundaries`
 to check the import and write boundaries.
+
+## Company emergency stop
+
+A Board operator can stop execution from the company's general settings.
+The Stop closes admission for the company, records a reason, and requests
+cancellation of queued, running, and scheduled retry runs. The agent lifecycle
+worker can finish cancellation after the request returns. A repeated Stop
+retains the original reason and retries unfinished delivery.
+
+Resume becomes available after active work and its environment cleanup settle.
+It clears the emergency stop and preserves a manual or monetary pause. Cleared
+admission lets normal scheduling continue. Cancelled runs retain their terminal
+state.
+
+The optional attempted-run budget limits new run IDs over a rolling window.
+Queue admission and provider dispatch reuse a durable decision for each run ID.
+The ledger and rolling windows account for attempts independently of billed
+usage. An active hard limit can apply to the company, an agent, or a project.

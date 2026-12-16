@@ -1,3 +1,7 @@
+import { companyEmergencyStopSchema } from "@paperclipai/shared";
+import {
+  COMPANY_STOP_ERROR_CODE, getCompanyEmergencyStop, resumeCompanyExecution, stopCompanyExecution,
+} from "../services/company-emergency-stop.js";
 import { communicationFactsSchema, decideCommunication, measureClarity } from "@paperclipai/shared";
 import { CommunicationFailure, createCommunication, restrictPolicy } from "../modules/communication/index.js";
 import { communicationError, communicationPolicyWriteSchema, communicationRevisionHeader, communicationScopeSchema } from "./communication.js";
@@ -486,6 +490,30 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       },
     });
     res.json(result);
+  });
+
+  router.get("/:companyId/emergency-stop", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    res.json(await getCompanyEmergencyStop(db, companyId));
+  });
+
+  router.post("/:companyId/emergency-stop", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    const { reason } = companyEmergencyStopSchema.parse(req.body);
+    const heartbeat = heartbeatService(db);
+    res.json(await stopCompanyExecution(db, companyId, reason, getActorInfo(req), (runId, message) =>
+      heartbeat.cancelRun(runId, message, { errorCode: COMPANY_STOP_ERROR_CODE, suppressImmediateRecovery: true })));
+  });
+
+  router.post("/:companyId/emergency-resume", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    res.json(await resumeCompanyExecution(db, companyId, getActorInfo(req)));
   });
 
   router.get("/:companyId", async (req, res) => {

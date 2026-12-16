@@ -12,6 +12,7 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
   agentNameKey: string | null;
   claimedAt: Date;
   claimValues: PgUpdateSetSource<typeof heartbeatRuns>;
+  admitAttempt?: (tx: Db, run: typeof heartbeatRuns.$inferSelect) => Promise<boolean>;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const context = input.run.contextSnapshot as Record<string, unknown> | null;
   const issueId = context?.issueId;
@@ -40,6 +41,7 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
       await assertNoExternalOverlap(tx, run.companyId, run.agentId);
       await assertAgentRunSlotFree(tx, run);
     });
+    if (input.admitAttempt && !await input.admitAttempt(tx as unknown as Db, run)) return null;
     const locked = await claimNativeReviewExecutionLock(tx as unknown as Db, {
       companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
       contextSnapshot: context, agentNameKey: input.agentNameKey, claimedAt: input.claimedAt,

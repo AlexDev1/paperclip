@@ -1,5 +1,6 @@
 import type {
   Company,
+  CompanyEmergencyStopStatus,
   CompanyPortabilityExportRequest,
   CompanyPortabilityExportPreviewResult,
   CompanyPortabilityExportResult,
@@ -90,6 +91,12 @@ export const companiesApi = {
    */
   detachInflightList: () => detachInflightGet(COMPANIES_LIST_PATH),
   get: (companyId: string) => api.get<Company>(`/companies/${companyId}`),
+  getEmergencyStop: (companyId: string) =>
+    api.get<CompanyEmergencyStopStatus>(`/companies/${companyId}/emergency-stop`),
+  stopExecution: (companyId: string, reason: string) =>
+    api.post<CompanyEmergencyStopStatus>(`/companies/${companyId}/emergency-stop`, { reason }),
+  resumeExecution: (companyId: string) =>
+    api.post<CompanyEmergencyStopStatus>(`/companies/${companyId}/emergency-resume`, {}),
   stats: () => api.get<CompanyStats>("/companies/stats"),
   create: (data: {
     name: string;
