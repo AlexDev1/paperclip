@@ -156,7 +156,7 @@ test("keeps screenshots and legacy answers attached to their question across Tas
     ]));
     expect(JSON.stringify(receipt.result)).not.toContain("discard.png");
     await expect(draft(page)).toHaveCount(0);
-    const resultImage = page.getByRole("img", { name: "evidence.png" }).last();
+    const resultImage = page.getByRole("button", { name: "Open image: evidence.png", exact: true }).last();
     await expect(resultImage).toBeVisible();
     const resultSrc = await resultImage.getAttribute("src");
     expect(resultSrc).toMatch(/\/api\/attachments\/[0-9a-f-]+\/content/);
