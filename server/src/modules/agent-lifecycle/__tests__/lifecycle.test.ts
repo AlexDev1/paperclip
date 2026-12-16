@@ -457,6 +457,30 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(stopped.resultJson).toMatchObject({ pauseStop: { holds: ["budget"] } });
   });
 
+  it.each(["none", "manual", "budget"])("finishes proven legacy pre-dispatch pause with %s hold", async hold => {
+    const agent = await hire();
+    const driver = createLifecycleDriver(db, {} as never);
+    const phases: string[] = [];
+    const work = worker(async row => { phases.push(row.lifecycleState); return row.lifecycleState === "verifying" ? "complete" : driver.runHost(row); });
+    await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id));
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "cancelled", runtimeMode: "legacy",
+      executionStage: "settled", startedAt: new Date(), finishedAt: new Date(), errorCode: "agent_not_invokable",
+      error: "Cancelled: agent not invokable at execution-start",
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } });
+    const lifecycle = createAgentLifecycle(db);
+    await lifecycle.pauseAgent(agent.id);
+    if (hold === "none") await lifecycle.resumeAgent(agent.id);
+    if (hold === "budget") await db.update(agents).set({ lifecycleHolds: ["budget"] }).where(eq(agents.id, agent.id));
+    await work.process(agent.id);
+    if (hold === "none") {
+      expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle", lifecycleHolds: [] });
+      expect(phases).toEqual(expect.arrayContaining(["pausing", "resuming"]));
+    } else {
+      expect(await current(agent.id)).toMatchObject({ lifecycleState: "paused", status: "paused", lifecycleHolds: [hold] });
+      expect(phases).toContain("pausing");
+    }
+  });
+
   it("records why a budget pause started on its lifecycle operation", async () => {
     const agent = await hire();
     await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id));

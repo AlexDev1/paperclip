@@ -150,6 +150,71 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
   let db: Db;
   const { fixture, liveRun } = setupRunControlDatabase("paperclip-heartbeat-run-control-module", value => { db = value; });
 
+  it.each([
+    ["legacy_disposition_repair_suppressed", "Disposition repair suppressed: recorded_disposition"],
+    ["legacy_disposition_repair_suppressed", "Disposition repair suppressed: existing_execution"],
+    ["agent_not_invokable", "Cancelled: agent not invokable at execution-start"],
+  ])("recognizes proven pre-dispatch legacy cancellation %s", async (errorCode, error) => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: agent.id, status: "cancelled", runtimeMode: "legacy",
+      executionStage: "settled", startedAt: new Date(), finishedAt: new Date(), errorCode, error,
+      logRef: errorCode === "legacy_disposition_repair_suppressed" ? "legacy-log" : null,
+      runtimeModeResolvedAt: errorCode === "legacy_disposition_repair_suppressed" ? new Date() : null,
+      usageJson: errorCode === "legacy_disposition_repair_suppressed" ? { accountingProviderWorkStarted: false, accountingReceiptReady: false, accountingReceiptSequence: 0 } : { ledgerScope: "agent" },
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+    }).returning();
+    await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: run.id,
+      provider: "local", providerLeaseId: randomUUID(), status: "expired", releasedAt: new Date(), leasePolicy: "ephemeral" });
+    await db.insert(heartbeatRunEvents).values([
+      { companyId: company.id, agentId: agent.id, runId: run.id, seq: 1, eventType: "lifecycle", stream: "system", level: "info", message: "settled" },
+      { companyId: company.id, agentId: agent.id, runId: run.id, seq: 2, eventType: "legacy.case_handoff_cleanup_intent", stream: "system", level: "info", message: "cleanup" },
+    ]);
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBeNull();
+  });
+
+  it.each(["receipt", "provider event"])("keeps legacy repair blocked with %s", async kind => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "cancelled", runtimeMode: "legacy", runtimeModeResolvedAt: new Date(), executionStage: "settled",
+      startedAt: new Date(), finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+      error: "Disposition repair suppressed: existing_execution", logRef: "legacy-log",
+      usageJson: { accountingProviderWorkStarted: false, accountingReceiptReady: kind === "receipt", accountingReceiptSequence: 0 },
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } }).returning();
+    if (kind === "provider event") await db.insert(heartbeatRunEvents).values({ companyId: company.id,
+      agentId: agent.id, runId: run.id, seq: 1, eventType: "adapter.invoke", stream: "system", level: "info", message: "invoked" });
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("legacy_stop_unproven");
+  });
+
+  it.each(["wrong error", "retry", "process start", "provider event", "active lease", "resolved", "log", "usage", "provider work", "pending cancellation", "resource"])(
+    "keeps legacy stop blocked with %s", async kind => {
+      const { company, agent } = await fixture();
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: company.id, agentId: agent.id, status: "cancelled", runtimeMode: "legacy",
+        executionStage: "settled", startedAt: new Date(), finishedAt: new Date(),
+        errorCode: "agent_not_invokable", error: kind === "wrong error" ? "different" : "Cancelled: agent not invokable at execution-start",
+        processStartedAt: kind === "process start" ? new Date() : null,
+        controllerLeaseExpiresAt: kind === "active lease" ? new Date(Date.now() + 60_000) : null,
+        runtimeModeResolvedAt: kind === "resolved" ? new Date() : null,
+        logRef: kind === "log" ? "log" : null,
+        usageJson: kind === "usage" ? { accountingProviderWorkStarted: true } : null,
+        resultJson: kind === "provider work" ? { executionRecovery: { providerWorkStarted: true } } : kind === "pending cancellation" ? { executionCancellation: { state: "pending" } } : null,
+        runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+      }).returning();
+      if (kind === "resource") await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: run.id,
+        provider: "local", providerLeaseId: randomUUID(), status: "active", leasePolicy: "ephemeral" });
+      if (kind === "provider event") await db.insert(heartbeatRunEvents).values({
+        companyId: company.id, agentId: agent.id, runId: run.id, seq: 1,
+        eventType: "adapter.invoke", stream: "system", level: "info", message: "invoked",
+      });
+      if (kind === "retry") {
+        const [previous] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "cancelled" }).returning();
+        await db.update(heartbeatRuns).set({ retryOfRunId: previous.id }).where(eq(heartbeatRuns.id, run.id));
+      }
+      expect(await agentExecutionStopBlocker(db, [agent.id])).toBe(kind === "active lease" ? "run_controller_lease_held" : kind === "resource" ? "environment_lease_unreleased" : "legacy_stop_unproven");
+    },
+  );
+
   it.each(["queued", "running", "cancelled", "succeeded"] as const)("does not supersede a retry that becomes %s between lookup and the cancellation fence", async status => {
     const { company, agent } = await fixture();
     const [run] = await db.insert(heartbeatRuns).values({
