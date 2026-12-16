@@ -1,3 +1,4 @@
+import { admitRunAttemptInTransaction } from "../../../services/budget-run-attempts.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -1534,6 +1535,12 @@ export function createPostgresRunDispatchAdapter(
       // Commit budget-owned hold/enforcement changes before the caller handles
       // denial. Throwing here would roll back the very stop intent we found.
       if (admissionBlockReason) return { dispatched: false as const, admissionBlockReason };
+      if (!stopRecovery) {
+        const [reservation] = await tx.select({ projectId: budgetReservations.projectId }).from(budgetReservations)
+          .where(and(eq(budgetReservations.companyId, run.companyId), eq(budgetReservations.id, input.reservationId)));
+        const attemptBlock = await admitRunAttemptInTransaction(tx, run, reservation?.projectId ?? null);
+        if (attemptBlock) return { dispatched: false as const, admissionBlockReason: attemptBlock };
+      }
 
       const priorDispatch = parseObject(parseObject(run.usageJson).budgetDispatch);
       const recoveryLeaseOwner = input.recoveryLeaseOwner ?? null;

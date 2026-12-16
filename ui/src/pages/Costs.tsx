@@ -46,6 +46,7 @@ import { retainQuotaWindows } from "../lib/quota-refresh";
 import { queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -327,6 +328,14 @@ export function Costs({
     onSuccess: invalidateBudgetViews,
   });
 
+  const [newAttemptLimit, setNewAttemptLimit] = useState("");
+  const [newAttemptWindow, setNewAttemptWindow] = useState<"rolling_24h" | "rolling_72h" | "rolling_7d">("rolling_24h");
+  const attemptLimitMutation = useMutation({
+    mutationFn: (amount: number) => budgetsApi.upsertPolicy(companyId, {
+      scopeType: "company", scopeId: companyId, metric: "attempted_runs", windowKind: newAttemptWindow, amount,
+    }),
+    onSuccess: () => { setNewAttemptLimit(""); invalidateBudgetViews(); },
+  });
   const incidentMutation = useMutation({
     mutationFn: (input: { incidentId: string; action: "keep_paused" | "raise_budget_and_resume"; amount?: number }) =>
       budgetsApi.resolveIncident(companyId, input.incidentId, input),
@@ -1059,6 +1068,26 @@ export function Costs({
               ) : null}
 
               <div className="space-y-5">
+                <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => {
+                  event.preventDefault();
+                  const amount = Number(newAttemptLimit);
+                  if (Number.isInteger(amount) && amount > 0 && amount <= 2_147_483_647) attemptLimitMutation.mutate(amount);
+                }}>
+                  <label className="space-y-1 text-sm">Attempt limit
+                    <Input required type="number" min={1} max={2_147_483_647} value={newAttemptLimit}
+                      onChange={(event) => setNewAttemptLimit(event.target.value)} />
+                  </label>
+                  <label className="space-y-1 text-sm">Window
+                    <select className="block rounded-md border bg-background px-3 py-2" value={newAttemptWindow}
+                      onChange={(event) => setNewAttemptWindow(event.target.value as typeof newAttemptWindow)}>
+                      <option value="rolling_24h">24 hours</option>
+                      <option value="rolling_72h">72 hours</option>
+                      <option value="rolling_7d">7 days</option>
+                    </select>
+                  </label>
+                  <Button type="submit" disabled={attemptLimitMutation.isPending}>Set attempt limit</Button>
+                  {attemptLimitMutation.error && <p role="alert" className="text-sm text-destructive">{attemptLimitMutation.error.message}</p>}
+                </form>
                 {(["company", "agent", "project"] as const).map((scopeType) => {
                   const rows = budgetPoliciesByScope[scopeType];
                   if (rows.length === 0) return null;

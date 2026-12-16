@@ -1,3 +1,5 @@
+import { admitRunAttemptInTransaction } from "../budget-run-attempts.js";
+import { resolveLedgerScopeForRun } from "./run-state.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -1531,6 +1533,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         issueId,
         stage: "claim",
       });
+    const { projectId: attemptProjectId } = await resolveLedgerScopeForRun(db, run.companyId, run);
+    const attemptBlock = await db.transaction(tx => admitRunAttemptInTransaction(
+      tx as unknown as Db, run, attemptProjectId,
+    ));
+    if (attemptBlock) {
+      const cancel = async () => {
+        await cancelRunInternal(run.id, attemptBlock, { errorCode: "attempted_run_limit_reached" });
+      };
+      if (deferredCancellations) deferredCancellations.push(cancel);
+      else await cancel();
+      return null;
+    }
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db

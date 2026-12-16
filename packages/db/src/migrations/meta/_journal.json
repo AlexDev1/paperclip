@@ -3641,6 +3641,13 @@
       "when": 1797418603493,
       "tag": "0521_foamy_lockheed",
       "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1797438783171,
+      "tag": "0522_chemical_santa_claus",
+      "breakpoints": true
     }
   ]
 }
