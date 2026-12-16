@@ -3,10 +3,13 @@ import { Bot, User } from "lucide-react";
 import type { IssueFiltersPopover } from "./IssueFiltersPopover";
 import { Button } from "./ui/button";
 import { FlyoutHeader } from "./ui/flyout";
+import { PriorityIcon } from "./PriorityIcon";
 import { StatusIcon } from "./StatusIcon";
 import { FilterGroup, FilterRow } from "./CollectionFilterOptions";
 import { IssueUpdatedRangeInputs } from "./IssueUpdatedRangeInputs";
-import { issueFilterLabel, issueStatusOrder, issueUpdatedWithinOptions, issueUpdatedWithinPatch, searchIssueFilterOptions, toggleIssueFilterValue } from "@/lib/issue-filters";
+import { issueFilterLabel, issuePriorityOrder, issueStatusOrder, issueUpdatedWithinOptions, issueUpdatedWithinPatch, searchIssueFilterOptions, toggleIssueFilterValue } from "@/lib/issue-filters";
+import { issuePriorityLabels } from "@/lib/issue-priority-labels";
+import { SHOW_TASK_PRIORITY_UI } from "@/lib/ui-flags";
 
 type PanelProps = Pick<ComponentProps<typeof IssueFiltersPopover>, "state" | "onChange" | "activeFilterCount" | "agents" | "projects" | "labels" | "creators" | "currentUserId" | "enableRoutineTasksFilter" | "enableAgentCreatedVisibilityFilter" | "enableLiveRunsFilter"> & { onClear: () => void };
 
@@ -26,6 +29,19 @@ export function IssueFilterPanel({ state, onChange, activeFilterCount, agents = 
         <FilterGroup title="Status" optionsKey="statuses">
           {issueStatusOrder.map(status => <FilterRow key={status} label={issueFilterLabel(status)} checked={state.statuses.includes(status)} onToggle={() => onChange({ statuses: toggleIssueFilterValue(state.statuses, status) })} icon={<StatusIcon status={status} />} />)}
         </FilterGroup>
+        {SHOW_TASK_PRIORITY_UI && (
+          <FilterGroup title="Priority" optionsKey="priorities">
+            {issuePriorityOrder.map(priority => (
+              <FilterRow
+                key={priority}
+                label={issuePriorityLabels[priority]}
+                checked={state.priorities.includes(priority)}
+                onToggle={() => onChange({ priorities: toggleIssueFilterValue(state.priorities, priority) })}
+                icon={<PriorityIcon priority={priority} decorative />}
+              />
+            ))}
+          </FilterGroup>
+        )}
         {enableLiveRunsFilter || enableAgentCreatedVisibilityFilter || enableRoutineTasksFilter ? <FilterGroup title="Visibility" optionsKey="visibility">
           {enableLiveRunsFilter ? <FilterRow label="Live runs only" checked={state.liveOnly === true} onToggle={() => onChange({ liveOnly: !state.liveOnly })} /> : null}
           {enableAgentCreatedVisibilityFilter ? <FilterRow label="Show agent-created tasks" checked={state.showAgentCreatedTasks} onToggle={() => onChange({ showAgentCreatedTasks: !state.showAgentCreatedTasks })} /> : null}

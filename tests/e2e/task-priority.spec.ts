@@ -79,7 +79,7 @@ test("creates, changes, groups, and filters the four task priorities", async ({ 
 
   await page.getByTitle("Filter", { exact: true }).click();
   const filter = page.getByRole("dialog", { name: "Filters", exact: true });
-  await filter.getByText(high, { exact: true }).click();
+  await filter.getByRole("checkbox", { name: high, exact: true }).click();
   await page.keyboard.press("Escape");
   await expect(page.locator('[data-slot="task-row-title"]').filter({ hasText: /^Priority / })).toHaveText(["Priority default task"]);
   await page.getByRole("button", { name: "Board view", exact: true }).click();
