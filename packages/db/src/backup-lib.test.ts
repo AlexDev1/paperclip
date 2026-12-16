@@ -2,10 +2,11 @@ import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import postgres from "postgres";
-import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
+import { createBufferedGzipTextWriter, createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -65,6 +66,32 @@ describe("createBufferedTextFileWriter", () => {
     await writer.close();
 
     expect(fs.readFileSync(outputPath, "utf8")).toBe(lines.join("\n"));
+  });
+
+  it("streams buffered DDL and raw chunks through gzip with backpressure and exact bytes", async () => {
+    const compressedChunks: Buffer[] = [];
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk, _encoding, callback) {
+        compressedChunks.push(Buffer.from(chunk));
+        setTimeout(callback, 1);
+      },
+    });
+    const writer = createBufferedGzipTextWriter(output, 64);
+    const ddlLines = Array.from({ length: 4096 }, (_, index) => (
+      `CREATE TABLE synthetic_${index}_${(index * 2654435761 >>> 0).toString(36)} (value text);`
+    ));
+
+    await writer.emit("-- Unicode header: Привет 🌍");
+    for (const line of ddlLines) await writer.emit(line);
+    await writer.writeRaw(Buffer.from("COPY synthetic_data FROM stdin;\nα\tline\n\\.\n"));
+    await writer.emit("-- tail marker");
+    await writer.close();
+
+    const expected = ["-- Unicode header: Привет 🌍", ...ddlLines].join("\n")
+      + "COPY synthetic_data FROM stdin;\nα\tline\n\\.\n-- tail marker";
+    expect(gunzipSync(Buffer.concat(compressedChunks)).toString("utf8")).toBe(expected);
+    expect(compressedChunks.length).toBeGreaterThan(0);
   });
 });
 

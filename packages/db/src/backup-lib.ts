@@ -4,6 +4,8 @@ import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
+import { once } from "node:events";
+import type { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import postgres from "postgres";
@@ -532,6 +534,86 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
   };
 }
 
+type GzipTextWriter = {
+  emit(line: string): Promise<void>;
+  drain(): Promise<void>;
+  writeRaw(chunk: string | Buffer): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+};
+
+/** Write the SQL generator's existing line and raw chunks directly into gzip. */
+export function createBufferedGzipTextWriter(output: Writable, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES): GzipTextWriter {
+  const flushThreshold = Math.max(1, Math.trunc(maxBufferedBytes));
+  const gzip = createGzip();
+  const pipelinePromise = pipeline(gzip, output);
+  // The promise is also awaited by close/write failures; mark it handled while
+  // the producer is still generating SQL so a fast stream failure is not lost.
+  void pipelinePromise.catch(() => {});
+  let bufferedLines: string[] = [];
+  let bufferedBytes = 0;
+  let firstChunk = true;
+  let closed = false;
+
+  const write = async (chunk: string | Buffer): Promise<void> => {
+    if (!gzip.write(chunk)) await once(gzip, "drain");
+  };
+
+  const flush = async (): Promise<void> => {
+    if (bufferedLines.length === 0) return;
+    const linesToWrite = bufferedLines;
+    bufferedLines = [];
+    bufferedBytes = 0;
+    const chunkBody = linesToWrite.join("\n");
+    const chunk = firstChunk ? chunkBody : `\n${chunkBody}`;
+    firstChunk = false;
+    await write(chunk);
+  };
+
+  const ensureOpen = () => {
+    if (closed) throw new Error("Cannot write to closed gzip backup stream");
+  };
+
+  return {
+    async emit(line: string) {
+      ensureOpen();
+      bufferedLines.push(line);
+      bufferedBytes += Buffer.byteLength(line, "utf8") + 1;
+      if (bufferedBytes >= flushThreshold) await flush();
+    },
+    async drain() {
+      ensureOpen();
+      await flush();
+    },
+    async writeRaw(chunk: string | Buffer) {
+      ensureOpen();
+      await flush();
+      firstChunk = false;
+      await write(chunk);
+    },
+    async close() {
+      if (closed) return;
+      await flush();
+      closed = true;
+      gzip.end();
+      await pipelinePromise;
+    },
+    async abort() {
+      if (closed) return;
+      closed = true;
+      bufferedLines = [];
+      bufferedBytes = 0;
+      gzip.destroy();
+      output.destroy();
+      await pipelinePromise.catch(() => {});
+    },
+  };
+}
+
+function createBufferedGzipTextFileWriter(filePath: string, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES): GzipTextWriter {
+  return createBufferedGzipTextWriter(createWriteStream(filePath), maxBufferedBytes);
+}
+
 export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
   const filenamePrefix = opts.filenamePrefix ?? "paperclip";
   const retention = opts.retention;
@@ -552,9 +634,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // Initial and final sleep checks can run within the same second. A failed
   // second checkpoint must never overwrite the first verified recovery point.
   const checkpointSuffix = opts.verifyBeforePrune ? `-${randomUUID()}` : "";
-  const sqlFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql`);
-  const backupFile = `${sqlFile}.gz`;
-  const writer = createBufferedTextFileWriter(sqlFile);
+  const backupFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql.gz`);
+  let writer: GzipTextWriter | null = null;
 
   try {
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
@@ -583,7 +664,6 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         // Only an engine failure can select the JavaScript fallback. Once
         // pg_dump succeeds, archive verification or persistence failures
         // must retain their original error and must not reuse a closed writer.
-        await writer.abort();
         const sizeBytes = statSync(backupFile).size;
         await opts.verifyBeforePrune?.(backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
@@ -593,23 +673,24 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await sql`SELECT 1`;
 
-    const emit = (line: string) => writer.emit(line);
-    const emitStatement = (statement: string) => {
-      emit(statement);
-      emit(STATEMENT_BREAKPOINT);
+    writer = createBufferedGzipTextFileWriter(backupFile);
+    const emit = (line: string) => writer!.emit(line);
+    const emitStatement = async (statement: string) => {
+      await emit(statement);
+      await emit(STATEMENT_BREAKPOINT);
     };
-    const emitStatementBoundary = () => {
-      emit(STATEMENT_BREAKPOINT);
+    const emitStatementBoundary = async () => {
+      await emit(STATEMENT_BREAKPOINT);
     };
 
-    emit("-- Paperclip database backup");
-    emit(`-- Created: ${new Date().toISOString()}`);
-    emit("");
-    emitStatement("BEGIN;");
-    emitStatement("SET LOCAL session_replication_role = replica;");
-    emitStatement("SET LOCAL client_min_messages = warning;");
-    emitStatement("SET LOCAL check_function_bodies = false;");
-    emit("");
+    await emit("-- Paperclip database backup");
+    await emit(`-- Created: ${new Date().toISOString()}`);
+    await emit("");
+    await emitStatement("BEGIN;");
+    await emitStatement("SET LOCAL session_replication_role = replica;");
+    await emitStatement("SET LOCAL client_min_messages = warning;");
+    await emitStatement("SET LOCAL check_function_bodies = false;");
+    await emit("");
 
     const allTables = await sql<TableDefinition[]>`
       SELECT table_schema AS schema_name, table_name AS tablename
@@ -685,18 +766,18 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     for (const seq of sequences) schemas.add(seq.sequence_schema);
     const extraSchemas = [...schemas].filter((schemaName) => schemaName !== "public");
     if (extraSchemas.length > 0) {
-      emit("-- Schemas");
+      await emit("-- Schemas");
       for (const schemaName of extraSchemas) {
-        emitStatement(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(schemaName)};`);
+        await emitStatement(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(schemaName)};`);
       }
-      emit("");
+      await emit("");
     }
 
     for (const e of enums) {
       const labels = e.labels.map((l) => `'${l.replace(/'/g, "''")}'`).join(", ");
-      emitStatement(`CREATE TYPE ${quoteQualifiedName(e.schema_name, e.typname)} AS ENUM (${labels});`);
+      await emitStatement(`CREATE TYPE ${quoteQualifiedName(e.schema_name, e.typname)} AS ENUM (${labels});`);
     }
-    if (enums.length > 0) emit("");
+    if (enums.length > 0) await emit("");
 
     const extensions = await sql<ExtensionDefinition[]>`
       SELECT
@@ -708,25 +789,25 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       ORDER BY e.extname
     `;
     if (extensions.length > 0) {
-      emit("-- Extensions");
+      await emit("-- Extensions");
       for (const extension of extensions) {
-        emitStatement(
+        await emitStatement(
           `CREATE EXTENSION IF NOT EXISTS ${quoteIdentifier(extension.extension_name)} WITH SCHEMA ${quoteIdentifier(extension.schema_name)};`,
         );
       }
-      emit("");
+      await emit("");
     }
 
     if (sequences.length > 0) {
-      emit("-- Sequences");
+      await emit("-- Sequences");
       for (const seq of sequences.filter(seq => !seq.is_identity)) {
         const qualifiedSequenceName = quoteQualifiedName(seq.sequence_schema, seq.sequence_name);
-        emitStatement(`DROP SEQUENCE IF EXISTS ${qualifiedSequenceName} CASCADE;`);
-        emitStatement(
+        await emitStatement(`DROP SEQUENCE IF EXISTS ${qualifiedSequenceName} CASCADE;`);
+        await emitStatement(
           `CREATE SEQUENCE ${qualifiedSequenceName} AS ${seq.data_type} INCREMENT BY ${seq.increment} MINVALUE ${seq.minimum_value} MAXVALUE ${seq.maximum_value} START WITH ${seq.start_value}${seq.cycle_option === "YES" ? " CYCLE" : " NO CYCLE"};`,
         );
       }
-      emit("");
+      await emit("");
     }
 
     // Get full CREATE TABLE DDL via column info
@@ -752,8 +833,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         ORDER BY ordinal_position
       `;
 
-      emit(`-- Table: ${schema_name}.${tablename}`);
-      emitStatement(`DROP TABLE IF EXISTS ${qualifiedTableName} CASCADE;`);
+      await emit(`-- Table: ${schema_name}.${tablename}`);
+      await emitStatement(`DROP TABLE IF EXISTS ${qualifiedTableName} CASCADE;`);
 
       const colDefs: string[] = [];
       for (const col of columns) {
@@ -805,22 +886,22 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         colDefs.push(`  CONSTRAINT "${p.constraint_name}" PRIMARY KEY (${cols})`);
       }
 
-      emit(`CREATE TABLE ${qualifiedTableName} (`);
-      emit(colDefs.join(",\n"));
-      emit(");");
-      emitStatementBoundary();
-      emit("");
+      await emit(`CREATE TABLE ${qualifiedTableName} (`);
+      await emit(colDefs.join(",\n"));
+      await emit(");");
+      await emitStatementBoundary();
+      await emit("");
     }
 
     const ownedSequences = sequences.filter((seq) => !seq.is_identity && seq.owner_table && seq.owner_column);
     if (ownedSequences.length > 0) {
-      emit("-- Sequence ownership");
+      await emit("-- Sequence ownership");
       for (const seq of ownedSequences) {
-        emitStatement(
+        await emitStatement(
           `ALTER SEQUENCE ${quoteQualifiedName(seq.sequence_schema, seq.sequence_name)} OWNED BY ${quoteQualifiedName(seq.owner_schema ?? "public", seq.owner_table!)}.${quoteIdentifier(seq.owner_column!)};`,
         );
       }
-      emit("");
+      await emit("");
     }
 
     // Unique constraints must exist before foreign keys that reference them.
@@ -846,12 +927,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     const uniques = allUniqueConstraints.filter((entry) => includedTableNames.has(tableKey(entry.schema_name, entry.tablename)));
 
     if (uniques.length > 0) {
-      emit("-- Unique constraints");
+      await emit("-- Unique constraints");
       for (const u of uniques) {
         const cols = u.column_names.map((c) => `"${c}"`).join(", ");
-        emitStatement(`ALTER TABLE ${quoteQualifiedName(u.schema_name, u.tablename)} ADD CONSTRAINT "${u.constraint_name}" UNIQUE (${cols});`);
+        await emitStatement(`ALTER TABLE ${quoteQualifiedName(u.schema_name, u.tablename)} ADD CONSTRAINT "${u.constraint_name}" UNIQUE (${cols});`);
       }
-      emit("");
+      await emit("");
     }
 
     // Collect foreign keys now. Emit them after routines and standalone indexes
@@ -915,12 +996,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       ORDER BY n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
     `;
     if (routines.length > 0) {
-      emit("-- Functions and procedures");
+      await emit("-- Functions and procedures");
       for (const routine of routines) {
         const definition = routine.definition.trimEnd();
-        emitStatement(definition.endsWith(";") ? definition : `${definition};`);
+        await emitStatement(definition.endsWith(";") ? definition : `${definition};`);
       }
-      emit("");
+      await emit("");
     }
 
     // Indexes (non-primary, non-unique-constraint)
@@ -938,23 +1019,23 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     const indexes = allIndexes.filter((entry) => includedTableNames.has(tableKey(entry.schema_name, entry.tablename)));
 
     if (indexes.length > 0) {
-      emit("-- Indexes");
+      await emit("-- Indexes");
       for (const idx of indexes) {
-        emitStatement(`${idx.indexdef};`);
+        await emitStatement(`${idx.indexdef};`);
       }
-      emit("");
+      await emit("");
     }
 
     if (fks.length > 0) {
-      emit("-- Foreign keys");
+      await emit("-- Foreign keys");
       for (const fk of fks) {
         const srcCols = fk.source_columns.map((c) => `"${c}"`).join(", ");
         const tgtCols = fk.target_columns.map((c) => `"${c}"`).join(", ");
-        emitStatement(
+        await emitStatement(
           `ALTER TABLE ${quoteQualifiedName(fk.source_schema, fk.source_table)} ADD CONSTRAINT "${fk.constraint_name}" FOREIGN KEY (${srcCols}) REFERENCES ${quoteQualifiedName(fk.target_schema, fk.target_table)} (${tgtCols}) ON UPDATE ${fk.update_rule} ON DELETE ${fk.delete_rule};`,
         );
       }
-      emit("");
+      await emit("");
     }
 
     // Dump data for each table
@@ -974,11 +1055,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       `;
       const colNames = cols.map((c) => `"${c.column_name}"`).join(", ");
 
-      emit(`-- Data for: ${schema_name}.${tablename} (${count[0]!.n} rows)`);
+      await emit(`-- Data for: ${schema_name}.${tablename} (${count[0]!.n} rows)`);
 
       const nullifiedColumns = nullifiedColumnsByTable.get(currentTableKey) ?? new Set<string>();
       if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
-        emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
+        await emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
         await writer.writeRaw("\n");
         const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         try {
@@ -992,8 +1073,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           await copySql.end();
         }
         await writer.writeRaw("\\.\n");
-        emitStatementBoundary();
-        emit("");
+        await emitStatementBoundary();
+        await emit("");
         continue;
       }
 
@@ -1011,11 +1092,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           const values = row.map((rawValue, index) =>
             formatSqlValue(rawValue, cols[index]?.column_name, nullifiedColumns, cols[index]?.data_type),
           );
-          emitStatement(`INSERT INTO ${qualifiedTableName} (${colNames})${overrideIdentity ? " OVERRIDING SYSTEM VALUE" : ""} VALUES (${values.join(", ")});`);
+          await emitStatement(`INSERT INTO ${qualifiedTableName} (${colNames})${overrideIdentity ? " OVERRIDING SYSTEM VALUE" : ""} VALUES (${values.join(", ")});`);
         }
         await writer.drain();
       }
-      emit("");
+      await emit("");
     }
 
     const allTriggers = await sql<{
@@ -1038,16 +1119,16 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       includedTableNames.has(tableKey(entry.schema_name, entry.tablename))
     ));
     if (triggers.length > 0) {
-      emit("-- Triggers");
+      await emit("-- Triggers");
       for (const trigger of triggers) {
-        emitStatement(`${trigger.definition};`);
+        await emitStatement(`${trigger.definition};`);
       }
-      emit("");
+      await emit("");
     }
 
     // Sequence values
     if (sequences.length > 0) {
-      emit("-- Sequence values");
+      await emit("-- Sequence values");
       for (const seq of sequences) {
         const qualifiedSequenceName = quoteQualifiedName(seq.sequence_schema, seq.sequence_name);
         const val = await sql.unsafe<{ last_value: string; is_called: boolean }[]>(
@@ -1057,22 +1138,16 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           seq.owner_table !== null
             && excludedTableNames.has(seq.owner_table);
         if (val[0] && !skipSequenceValue) {
-          emitStatement(`SELECT setval('${qualifiedSequenceName.replaceAll("'", "''")}', ${val[0].last_value}, ${val[0].is_called ? "true" : "false"});`);
+          await emitStatement(`SELECT setval('${qualifiedSequenceName.replaceAll("'", "''")}', ${val[0].last_value}, ${val[0].is_called ? "true" : "false"});`);
         }
       }
-      emit("");
+      await emit("");
     }
 
-    emitStatement("COMMIT;");
-    emit("");
+    await emitStatement("COMMIT;");
+    await emit("");
 
     await writer.close();
-
-    // Compress the SQL file with gzip
-    const sqlReadStream = createReadStream(sqlFile);
-    const gzWriteStream = createWriteStream(backupFile);
-    await pipeline(sqlReadStream, createGzip(), gzWriteStream);
-    unlinkSync(sqlFile);
 
     const sizeBytes = statSync(backupFile).size;
     await opts.verifyBeforePrune?.(backupFile);
@@ -1084,12 +1159,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       prunedCount,
     };
   } catch (error) {
-    await writer.abort();
+    await writer?.abort();
     if (existsSync(backupFile)) {
       try { unlinkSync(backupFile); } catch { /* ignore */ }
-    }
-    if (existsSync(sqlFile)) {
-      try { unlinkSync(sqlFile); } catch { /* ignore */ }
     }
     throw error;
   } finally {
