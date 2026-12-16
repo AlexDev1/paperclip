@@ -1,3 +1,4 @@
+import { TaskCommunicationPanel } from "../communication/TaskCommunicationPanel";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { ArtifactUploadContent, type ArtifactUploadEntry } from "@/components/artifacts/ArtifactUploadControls";
@@ -74,6 +75,7 @@ interface IssuePropertiesArtifactsTabProps {
   documentEditor?: TaskDocumentEditorOptions;
   uploadState?: { entries: ArtifactUploadEntry[]; retry: (id: string) => void; dismiss: (id: string) => void };
   onOpenDocument?: (document: IssueDocument) => void;
+  hasCommunicationReports?: boolean;
   documentDeepLink?: {
     requestId: number;
     documentKey: string;
@@ -431,12 +433,14 @@ function DocumentRow({
 export function IssuePropertiesArtifactsTab({
   issue,
   documentEditor,
+  hasCommunicationReports = false,
   documentDeepLink,
   onOpenDocument,
   uploadState,
 }: IssuePropertiesArtifactsTabProps) {
   const { enabled: v1 } = useArtifactsV1Enabled();
   const documentAuthoring = documentEditor !== undefined;
+  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const {
     data: attachments,
     isPending: attachmentsPending,
@@ -587,15 +591,17 @@ export function IssuePropertiesArtifactsTab({
     const artifacts = uploadState ? (
       <ArtifactUploadContent empty={empty} entries={uploadState.entries} onRetry={uploadState.retry} onDismiss={uploadState.dismiss}>{content}</ArtifactUploadContent>
     ) : content;
-    return documentAuthoring ? (
+    return (
       <div className="space-y-4">
-        <TaskGeneralDocuments
+        {documentAuthoring && <TaskGeneralDocuments
           issue={issue}
           documentEditor={{ agentMap: agentsById, ...documentEditor }}
-        />
+        />}
+        <TaskCommunicationPanel key={issue.id} taskId={issue.id} companyId={issue.companyId} surface="reports"
+          conversation={Boolean(issue.conversationAgentId)} canOperate={Boolean(session?.user?.id ?? session?.session?.userId)} />
         {artifacts}
       </div>
-    ) : artifacts;
+    );
   };
 
   if (
@@ -604,6 +610,7 @@ export function IssuePropertiesArtifactsTab({
     fileRows.length === 0
   ) {
     if (feedback) return withUploads(feedback);
+    if (hasCommunicationReports) return withUploads(null);
     if (documentAuthoring && (documents ?? []).some((doc) => isGeneralTaskDocumentKey(doc.key))) {
       return withUploads(null);
     }

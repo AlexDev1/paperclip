@@ -761,7 +761,7 @@ If you're asked to make a plan, _do not mark the issue as done_. When the plan i
 
 If the plan needs explicit approval before implementation, update the `plan` document, create a `request_confirmation` issue-thread interaction bound to the latest plan revision, then update the source issue to `in_review` with a comment that links the plan and names the pending confirmation. This is a deliberate waiting path, not an abandoned productive run. Wait for acceptance before creating implementation subtasks. See `references/api-reference.md` for the interaction payload.
 
-To request implementation of this task, use the exact `plan` target and set `payload.implementationHandoff.assigneeAgentId`. Select the recipient from the Paperclip project and leave the issue in review. The owner's confirmation on the card is the implementation approval. Paperclip records it and assigns and schedules the agent against that plan revision. Use the original issue for status, dependencies, and checkout. For projects that use Paperclip for execution authority, the transfer requires no separate claim or receipt file.
+For a task that requires the owner to approve implementation, use the exact `plan` target and set `payload.implementationHandoff.assigneeAgentId`. Select the recipient from the Paperclip project and leave the issue in review. The owner's confirmation on the card is the implementation approval. Paperclip records it and assigns and schedules the agent against that plan revision. Use the original issue for status, dependencies, and checkout. For projects that use Paperclip for execution authority, the transfer requires no separate claim or receipt file.
 
 Follow the project instructions when the repository has a validator for Paperclip execution authority. Put the required task and repository plan binding in the `plan` document before requesting approval. The assignee uses the checkout in the run that received the handoff, then runs the repository validator with the normal Paperclip run environment.
 
@@ -868,3 +868,22 @@ provider, and keep the agent assigned with `continuationPolicy: "wake_assignee"`
 so the answer resumes verification. A handoff comment asking the user to comment
 back or reassign the task is not a confirmation card. The card records the user's
 answer; verify the provider's gate and publish result before continuing.
+
+### Communication v1
+
+Read the policy and current revisions when preparing a report. In Paperclip Runner use
+`communication_read`, `communication_submit_report`, and
+`communication_report_status`. They use the current run's task. Direct MCP tools use the
+same names and accept a subject ID. Direct CLI uses:
+
+```bash
+paperclipai issue communication read "$PAPERCLIP_TASK_ID" --json
+paperclipai issue communication submit-report "$PAPERCLIP_TASK_ID" --file report.json --idempotency-key final-v1 --json
+paperclipai issue communication report-status "$PAPERCLIP_TASK_ID" "$REPORT_ID" --json
+```
+
+A report submission includes `logicalResponseId`, `baseRevision`, `kind`, and a structured payload with `version`, `title`, `status`, `summary`,
+and `chunks`. Each chunk has typed blocks with unique `blockId` values. Use typed
+graphs or series to present workflows and comparable measurements. Check report status before
+claiming delivery. Keep external-chat replies short and name any risk or blocker.
+Keep private task links and credentials inside Paperclip.
