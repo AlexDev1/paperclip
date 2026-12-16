@@ -3,6 +3,7 @@ import { assets, caseAttachments, heartbeatRuns, issues, issueAttachments, runne
 import { isUuidLike } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { canActorReadHeartbeatRun } from "./heartbeat-run-privacy.js";
+import { reportAssetNamespace } from "../modules/communication/index.js";
 import { canActorReadCase } from "./case-access.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
@@ -19,6 +20,7 @@ export async function isRunnerApiResponseAsset(db: Pick<Db, "select">, asset: As
 }
 
 export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor, asset: Asset): Promise<boolean> {
+  if (namespace(asset) === reportAssetNamespace) return false;
   const access = authorizationService(db);
   if (actor.type === "agent") {
     if (actor.companyId !== asset.companyId) return false;

@@ -158,7 +158,7 @@ function parseCase(source, sourceAnchor) {
 }
 
 function parseMcpTools(source) {
-  return [...source.matchAll(/makeTool\(\s*"([^"]+)"\s*,\s*"([^"]+)"/g)].map((match) => {
+  return [...source.matchAll(/makeTool\(\s*"(paperclip[A-Za-z0-9]+)"\s*,\s*"([^"]+)"/g)].map((match) => {
     const [name, description] = [match[1], match[2]];
     const foldedInto = legacyMcpFoldTargets[name];
     return {
@@ -247,7 +247,7 @@ export async function buildMcpInventory(repoRoot) {
 
 export function validateInventories(inventories) {
   const errors = [];
-  const expectedCounts = { capabilities: 176, evaluations: 106, legacyMcpAliases: 42 };
+  const expectedCounts = { capabilities: 177, evaluations: 106, legacyMcpAliases: 42 };
   const normativeNames = ["capabilities", "evaluations"];
   const normativeRows = new Map();
   const globalNormativeIds = new Set();

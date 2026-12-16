@@ -1,3 +1,4 @@
+import { TaskCommunicationPanel } from "../components/communication/TaskCommunicationPanel";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -8595,6 +8596,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           )}
 
           {taskChatShellEnabled ? null : (
+            <TaskCommunicationPanel key={issue.id} taskId={issue.id} companyId={issue.companyId} surface="reports"
+              conversation={Boolean(issue.conversationAgentId)} canOperate={Boolean(session?.user?.id) || canManageTreeControl} />
+          )}
+
+          {taskChatShellEnabled ? null : (
             <IssueOutputSection
               workProducts={workProducts}
               onMediaClick={(item) => {
@@ -8764,6 +8770,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   : undefined
               }
             >
+              {resolvedDetailTab === "chat" && (
+                <TaskCommunicationPanel key={issue.id} taskId={issue.id} companyId={issue.companyId} surface="chat"
+                  conversation={Boolean(issue.conversationAgentId)} canOperate={Boolean(session?.user?.id) || canManageTreeControl} />
+              )}
               {resolvedDetailTab === "chat" ? (
                 <WorkspaceBaseRefRecoveryProvider issue={issue} agentMap={agentMap} onRepaired={() => { invalidateIssueDetail(); invalidateIssueCollections(); }}
                   baseRefUnavailableReason={!canManageBoardRuntime ? "You don’t have permission to repair this task’s workspace." : null}

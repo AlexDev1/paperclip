@@ -47,6 +47,34 @@ describe("issue subresource commands", () => {
     vi.restoreAllMocks();
   });
 
+  it("reads communication policy and sends the report revision and run", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
+    vi.stubGlobal("fetch", fetchMock);
+    const path = await mkdtemp(join(tmpdir(), "paperclip-communication-cli-"));
+    try {
+      const file = join(path, "report.json");
+      const body = {
+        logicalResponseId: "final", baseRevision: 1, kind: "final",
+        payload: { version: 1, title: "Result", status: "Done", summary: "Verified",
+          chunks: [{ blocks: [{ type: "paragraph", blockId: "result", text: "Checks passed." }] }] },
+      };
+      await writeFile(file, JSON.stringify(body));
+      await run(["issue", "communication", "read", ISSUE_ID, "--conversation"]);
+      await run(["issue", "communication", "submit-report", ISSUE_ID, "--file", file,
+        "--idempotency-key", "report-2", "--run-id", APPROVAL_ID]);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        `http://localhost:3100/api/conversations/${ISSUE_ID}/communication`,
+        `http://localhost:3100/api/issues/${ISSUE_ID}/reports`,
+      ]);
+      expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
+        method: "POST", headers: { "Idempotency-Key": "report-2", "x-paperclip-run-id": APPROVAL_ID },
+      });
+      expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual(body);
+    } finally {
+      await rm(path, { recursive: true, force: true });
+    }
+  });
+
   it("wraps core issue get, update, and delete endpoints", async () => {
     const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
     vi.stubGlobal("fetch", fetchMock);

@@ -1,3 +1,4 @@
+import { communicationChatPublication } from "../modules/communication/index.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
@@ -299,7 +300,7 @@ import {
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
-import { projectSafeChatPublication } from "./chat-publication-projection.js";
+import { projectSafeChatPublication, projectSafeChatPublicationText } from "./chat-publication-projection.js";
 import {
   listIssueReviewAttentionMap,
   reviewAttentionNone,
@@ -4888,6 +4889,7 @@ const issueListSelect = {
   privacyParentIssueId: issues.privacyParentIssueId,
   title: issues.title,
   titleNeedsGeneration: issues.titleNeedsGeneration,
+  communicationPreferences: issues.communicationPreferences,
   description: sql<string | null>`
     CASE
       WHEN ${issues.description} IS NULL THEN NULL
@@ -13703,6 +13705,10 @@ export function issueService(db: Db) {
       // sharing the fence with both question creation and Slack settlement.
       const issueQuery = dbOrTx
         .select({
+          id: issues.id,
+          title: issues.title,
+          conversationUserId: issues.conversationUserId,
+          communicationPreferences: issues.communicationPreferences,
           companyId: issues.companyId,
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
@@ -13712,13 +13718,10 @@ export function issueService(db: Db) {
         .where(eq(issues.id, issueId));
       // Caller-owned transactions (including chat and review comments) must
       // serialize with question creation before inserting the human comment.
-      const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
-        .then((rows: Array<{
-          companyId: string;
-          projectId: string | null;
-          executionPolicy: unknown;
-          conversationAgentId: string | null;
-        }>) => rows[0] ?? null);
+      const [issue]: Array<Pick<typeof issues.$inferSelect,
+        "id" | "title" | "conversationUserId" | "communicationPreferences"
+        | "companyId" | "projectId" | "executionPolicy" | "conversationAgentId"
+      >> = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery);
 
       if (!issue) throw notFound("Issue not found");
 
@@ -14305,6 +14308,12 @@ export function issueService(db: Db) {
                 issueId,
                 createdByRunId,
               );
+        const publicationBody = bindings.length && createdByRunId && actor.agentId
+          ? await communicationChatPublication(dbOrTx)(
+              issue, { id: actor.agentId, runId: createdByRunId },
+              { responseId: comment.id, text: redactedBody }, projectSafeChatPublicationText,
+            )
+          : redactedBody;
         const publicationCreatedAt = new Date();
         for (const binding of bindings) {
           await measureRunPhase("response.publish", () => dbOrTx.transaction(async (tx: DbTransaction) => {
@@ -14321,7 +14330,7 @@ export function issueService(db: Db) {
                 payload: projectSafeChatPublication({
                   classification: "external",
                   source: "agent_comment",
-                  text: redactedBody,
+                  text: publicationBody,
                 }),
                 state: "pending",
                 createdAt: publicationCreatedAt,

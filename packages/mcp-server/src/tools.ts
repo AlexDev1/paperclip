@@ -15,6 +15,7 @@ import {
   suggestTasksPayloadSchema,
   updateIssueSchema,
   upsertIssueDocumentSchema,
+  submitCommunicationReportSchema,
   linkIssueApprovalSchema,
 } from "@paperclipai/shared";
 import { PaperclipApiClient } from "./client.js";
@@ -265,6 +266,15 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
     workspace,
     runtimeServices: readWorkspaceRuntimeServices(workspace),
   };
+}
+
+const communicationSubject = z.object({
+  subjectId: issueIdSchema,
+  subject: z.enum(["issue", "conversation"]).default("issue"),
+});
+const communicationKey = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/u);
+function communicationPath(input: { subjectId: string; subject: "issue" | "conversation" }) {
+  return `/${input.subject}s/${encodeURIComponent(input.subjectId)}`;
 }
 
 export function createToolDefinitions(client: PaperclipApiClient): ToolDefinition[] {
@@ -687,5 +697,15 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
         });
       },
     ),
+    makeTool("communication_read", "Read the current task or conversation communication policy and report list.",
+      communicationSubject, (input) => client.requestJson("GET", `${communicationPath(input)}/communication`, { includeRunId: true })),
+    makeTool("communication_submit_report", "Queue a structured report for server rendering.",
+      communicationSubject.extend({ idempotencyKey: communicationKey, report: submitCommunicationReportSchema }),
+      ({ idempotencyKey, report, ...subject }) => client.requestJson("POST", `${communicationPath(subject)}/reports`, {
+        body: report, headers: { "Idempotency-Key": idempotencyKey },
+      })),
+    makeTool("communication_report_status", "Read the publication status of a report on the task or conversation.",
+      communicationSubject.extend({ reportId: z.string().guid() }),
+      ({ reportId, ...subject }) => client.requestJson("GET", `${communicationPath(subject)}/reports/${reportId}`, { includeRunId: true })),
   ];
 }

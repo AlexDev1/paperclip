@@ -43,13 +43,13 @@ describe("capability-semantic-tools.md stays in sync with the catalog", () => {
     expect(Number(alwaysHeader)).toBe(always.length);
     expect(Number(optionalHeader)).toBe(optional.length);
     // Guard against the historical 36-vs-37 drift the reconciliation plan flagged.
-    expect(SCENARIO_CATALOG.length).toBe(40);
+    expect(SCENARIO_CATALOG.length).toBe(44);
   });
 
   it("lists exactly the catalog's operation ids in the counts region", () => {
     const region = countsRegion();
     const backticked = new Set(
-      [...region.matchAll(/`([a-z_]+)`/g)]
+      [...region.matchAll(/`([a-zA-Z_.]+)`/g)]
         .map((match) => match[1])
         .filter((id) => capabilitySemanticTool(id) !== undefined),
     );

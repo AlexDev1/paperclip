@@ -67,3 +67,15 @@ export const API = {
   members: `${API_PREFIX}/members`,
   admin: `${API_PREFIX}/admin`,
 } as const;
+
+export const communicationApi = {
+  companyPolicy: `${API_PREFIX}/companies/:companyId/communication-policy`,
+  evaluate: `${API_PREFIX}/companies/:companyId/communication-policy/evaluate`,
+  issue: `${API_PREFIX}/issues/:id/communication`,
+  issueReports: `${API_PREFIX}/issues/:id/reports`,
+  conversation: `${API_PREFIX}/conversations/:id/communication`,
+  conversationReports: `${API_PREFIX}/conversations/:id/reports`,
+  report: `${API_PREFIX}/reports/:reportId`,
+  preview: `${API_PREFIX}/reports/:reportId/preview`,
+  download: `${API_PREFIX}/reports/:reportId/download`,
+} as const;

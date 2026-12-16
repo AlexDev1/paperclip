@@ -3226,3 +3226,7 @@ export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
+export * from "./communication/policy.js";
+export * from "./communication/clarity-metrics.js";
+export * from "./communication/report.js";
+export * from "./communication/errors.js";

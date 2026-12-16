@@ -16,6 +16,9 @@ import type { PrpSemanticToolEnvelope } from "../protocol/replay-contract.js";
 export type CapabilitySemanticToolExposure = "always" | "optional";
 
 export type CapabilitySemanticOperationId =
+  | "communication.read"
+  | "communication.submitReport"
+  | "communication.reportStatus"
   | "search_api"
   | "call_api"
   | "set_task_title"

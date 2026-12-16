@@ -1,3 +1,4 @@
+import { CommunicationPolicySettings } from "../components/communication/CommunicationPolicySettings";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
@@ -451,6 +452,7 @@ export function CompanySettings() {
           errorMessage={governanceMutation.error ? describeError(governanceMutation.error).body : null}
         />
       </div>
+      <CommunicationPolicySettings key={selectedCompanyId} companyId={selectedCompanyId!} />
       <AgentObservabilitySettingsSection companyId={selectedCompanyId!} />
 
       <InstanceGeneralSettings embedded />

@@ -26,13 +26,13 @@ list, not a disposition — they are never exposed as tools. See
 [capability disposition](capability-disposition.md) and
 [authorization and exposure](capability-authorization-and-exposure.md).
 
-The catalog holds **40 tools**: 14 always-agent tools and 26 optional tools
+The catalog holds **44 tools**: 18 always-agent tools and 26 optional tools
 across 10 groups.
 
 <!-- These counts are drift-checked against src/tools/capability-semantic-tool-catalog.ts
 by src/catalog/catalog-docs.test.ts; update the catalog, not the numbers. -->
 
-### Always-agent tools (14)
+### Always-agent tools (18)
 
 `get_task_context`, `get_task_history`, `list_documents`, `read_document`,
 `list_document_revisions`, `report_progress`, `answer_status_question`,
@@ -48,6 +48,11 @@ from a document key. Their schemas identify the active-task alternative.
 MCP bridges return direct required-property descriptions with missing-field
 errors, so the caller can correct the request before execution. Validation and
 task permissions still apply to every retry.
+
+Communication adds `communication.read`,
+`communication.submitReport`, and `communication.reportStatus`. In Paperclip
+these tools are scoped to the active run. Publishing a plan still requires the
+existing implementation handoff when policy calls for approval.
 
 ### Optional tools (26), by group
 
