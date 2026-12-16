@@ -553,13 +553,15 @@ export function createBufferedGzipTextWriter(output: Writable, maxBufferedBytes 
   output.on("error", recordPipelineError);
   const pipelinePromise = pipeline(gzip, output);
   void pipelinePromise.catch(recordPipelineError);
+  const getStreamError = () => output.errored ?? gzip.errored ?? pipelineError;
   let bufferedLines: string[] = [];
   let bufferedBytes = 0;
   let firstChunk = true;
   let closed = false;
 
   const throwIfUnavailable = () => {
-    if (pipelineError !== undefined) throw pipelineError;
+    const streamError = getStreamError();
+    if (streamError !== undefined) throw streamError;
     if (gzip.destroyed || output.destroyed) {
       throw new Error("Gzip backup stream closed before the SQL writer finished");
     }
@@ -584,11 +586,11 @@ export function createBufferedGzipTextWriter(output: Writable, maxBufferedBytes 
     };
     const onError = (error: Error) => {
       cleanup();
-      reject(pipelineError ?? error);
+      reject(getStreamError() ?? error);
     };
     const onClose = () => {
       cleanup();
-      reject(pipelineError ?? new Error("Gzip backup stream closed before drain"));
+      reject(getStreamError() ?? new Error("Gzip backup stream closed before drain"));
     };
 
     gzip.once("drain", onDrain);

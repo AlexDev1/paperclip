@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
 import * as postgresConnection from "./postgres-connection.js";
@@ -34,10 +35,26 @@ async function createTempDatabase(): Promise<string> {
 async function createSiblingDatabase(connectionString: string, databaseName: string): Promise<string> {
   const adminUrl = new URL(connectionString);
   adminUrl.pathname = "/postgres";
-  await ensurePostgresDatabase(adminUrl.toString(), databaseName);
   const targetUrl = new URL(connectionString);
   targetUrl.pathname = `/${databaseName}`;
-  return targetUrl.toString();
+  const targetConnectionString = targetUrl.toString();
+  const creation = await ensurePostgresDatabase(adminUrl.toString(), databaseName);
+  if (creation !== "created") {
+    throw new Error(`Expected a new sibling test database, but ${databaseName} already exists`);
+  }
+  cleanups.push(async () => {
+    const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+    try {
+      try {
+        await closeRegisteredClients(targetConnectionString, { scope: "database" });
+      } finally {
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      }
+    } finally {
+      await admin.end();
+    }
+  });
+  return targetConnectionString;
 }
 
 afterEach(async () => {
@@ -159,6 +176,70 @@ describe("database backup writers", () => {
     }
   });
 
+  it("preserves ENOSPC observed on a destroyed output before its error event", async () => {
+    const failure = Object.assign(new Error("synthetic disk full"), { code: "ENOSPC" });
+    let firstWriteCompleted!: () => void;
+    const firstWriteCompletedPromise = new Promise<void>(resolve => { firstWriteCompleted = resolve; });
+    let releaseDestroy: (() => void) | undefined;
+    let destroyStarted!: () => void;
+    const destroyStartedPromise = new Promise<void>(resolve => { destroyStarted = resolve; });
+    let errorEventEmitted = false;
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        callback();
+        firstWriteCompleted();
+      },
+      destroy(error, callback) {
+        if (error === failure) {
+          destroyStarted();
+          releaseDestroy = () => callback(error);
+          return;
+        }
+        callback(error);
+      },
+    });
+    output.once("error", () => { errorEventEmitted = true; });
+    const writer = createBufferedGzipTextWriter(output, 1);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await writer.emit("first table DDL");
+      await firstWriteCompletedPromise;
+
+      output.destroy(failure);
+      await destroyStartedPromise;
+      expect(output.destroyed).toBe(true);
+      expect(output.closed).toBe(false);
+      expect(output.errored).toBe(failure);
+
+      const failedEmit = writer.emit("next table DDL without COPY");
+      expect(errorEventEmitted).toBe(false);
+      await expect(Promise.race([
+        failedEmit,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("writer did not surface ENOSPC before error")), 500);
+        }),
+      ])).rejects.toBe(failure);
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+
+      releaseDestroy?.();
+      releaseDestroy = undefined;
+      const abortCompleted = writer.abort().then(() => true);
+      await expect(Promise.race([
+        abortCompleted,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("writer abort did not finish after ENOSPC")), 500);
+        }),
+      ])).resolves.toBe(true);
+      expect(output.destroyed).toBe(true);
+    } finally {
+      if (timer) clearTimeout(timer);
+      releaseDestroy?.();
+      await writer.abort();
+    }
+  });
+
   it("bounds DDL production while a Writable holds its callback, then resumes byte-exactly", async () => {
     const compressedChunks: Buffer[] = [];
     let releaseFirstWrite!: () => void;
@@ -220,7 +301,10 @@ describe("runDatabaseBackup", () => {
     let poll: ReturnType<typeof setInterval> | undefined;
     try {
       const clusterConnectionString = await createTempDatabase();
-      const connectionString = await createSiblingDatabase(clusterConnectionString, "paperclip_stream_backup_source");
+      const connectionString = await createSiblingDatabase(
+        clusterConnectionString,
+        `paperclip_stream_backup_source_${randomUUID().replaceAll("-", "")}`,
+      );
       const backupDir = createTempDir("stream-backup-compat-");
       source = postgres(connectionString, { max: 1, onnotice: () => {} });
       await source.unsafe(`
@@ -309,7 +393,17 @@ describe("runDatabaseBackup", () => {
   it("returns a gzip output failure and releases the SQL connection before the first flush", async () => {
     const backupTime = new Date("2026-06-07T08:09:10.000Z");
     let restoreConnectSpy: (() => void) | undefined;
-    let backupSqlEnded = false;
+    let releaseBackupClientEnd: (() => void) | undefined;
+    let markBackupClientEndStarted!: () => void;
+    let markBackupClientEndFinished!: () => void;
+    const backupClientEndStarted = new Promise<void>(resolve => { markBackupClientEndStarted = resolve; });
+    let backupClientEndFinished: Promise<void> | undefined;
+    let backupClientEndCompleted = false;
+    let backupClientEndCallStarted = false;
+    let forceCloseBackupClient: (() => Promise<void>) | undefined;
+    let backupPromise: ReturnType<typeof runDatabaseBackup> | undefined;
+    let backupSettled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const connectionString = await createTempDatabase();
       const backupDir = createTempDir("stream-output-error-");
@@ -331,25 +425,54 @@ describe("runDatabaseBackup", () => {
       const connectSpy = vi.spyOn(postgresConnection, "connectPostgres").mockImplementation((...args) => {
         const sql = connectPostgres(...args);
         const end = sql.end.bind(sql);
-        sql.end = (...endArgs) => {
-          backupSqlEnded = true;
-          return end(...endArgs);
+        forceCloseBackupClient = async () => { await end(); };
+        const endGate = new Promise<void>(resolve => { releaseBackupClientEnd = resolve; });
+        backupClientEndFinished = new Promise<void>(resolve => { markBackupClientEndFinished = resolve; });
+        sql.end = async (...endArgs) => {
+          backupClientEndCallStarted = true;
+          markBackupClientEndStarted();
+          await endGate;
+          try {
+            const result = await end(...endArgs);
+            backupClientEndCompleted = true;
+            return result;
+          } finally {
+            markBackupClientEndFinished();
+          }
         };
         return sql;
       });
       restoreConnectSpy = () => connectSpy.mockRestore();
 
-      const failure = await runDatabaseBackup({
+      backupPromise = runDatabaseBackup({
         connectionString,
         backupDir,
         filenamePrefix: "stream-output-error",
         backupEngine: "javascript",
         retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
-      }).then(() => null, error => error);
+      });
+      void backupPromise.then(() => { backupSettled = true; }, () => { backupSettled = true; });
+      await Promise.race([
+        backupClientEndStarted,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("backup client did not reach closeSql")), 2_000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(backupSettled).toBe(false);
+      releaseBackupClientEnd?.();
+
+      const failure = await backupPromise.then(() => null, error => error);
       expect(failure).toMatchObject({ code: "EISDIR" });
-      // This assertion fails if runDatabaseBackup stops calling closeSql in its finally block.
-      expect(backupSqlEnded).toBe(true);
+      expect(backupClientEndCompleted).toBe(true);
     } finally {
+      releaseBackupClientEnd?.();
+      await backupPromise?.catch(() => {});
+      if (backupClientEndCallStarted) await backupClientEndFinished;
+      else await forceCloseBackupClient?.();
+      if (timer) clearTimeout(timer);
       restoreConnectSpy?.();
       vi.useRealTimers();
     }
