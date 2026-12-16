@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import type { SandboxManagedRuntimeAssetProvision } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
+import { parseCodexConfig } from "@paperclipai/adapter-utils/codex-observability-profile";
 import { buildCodexAuthInboundProvision, CODEX_AUTH_MERGE_EXTRACT_SCRIPT_NAME } from "./codex-auth-merge-scripts.js";
 import { resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
 import { isCodexAuthCachePath, readSubscriptionAccountId } from "./codex-auth-cache.js";
@@ -11,6 +12,9 @@ import { isCodexAuthCachePath, readSubscriptionAccountId } from "./codex-auth-ca
 const TRUTHY_ENV_RE = /^(1|true|yes|on)$/i;
 const COPIED_SHARED_FILES = ["config.json", "config.toml", "instructions.md"] as const;
 const SYMLINKED_SHARED_FILES = ["auth.json"] as const;
+// This root key must precede TOML tables. Mark our default so gateway removal
+// can undo it without changing an operator's explicit value (including zero).
+const MANAGED_MCP_GRACE = "mcp_optional_startup_grace_ms = 3000 # Paperclip managed MCP";
 const MANAGED_MCP_BLOCK_START = "# BEGIN PAPERCLIP MANAGED MCP";
 const MANAGED_MCP_BLOCK_END = "# END PAPERCLIP MANAGED MCP";
 
@@ -316,6 +320,29 @@ function stripManagedMcpBlock(config: string): string {
   return `${config.slice(0, start)}${config.slice(end + MANAGED_MCP_BLOCK_END.length)}`.trimEnd();
 }
 
+function readRootMcpStartupGrace(config: string): { value: unknown } | null {
+  try {
+    const root = parseCodexConfig(config);
+    return { value: root.mcp_optional_startup_grace_ms };
+  } catch {
+    // Keep invalid user TOML intact so Codex reports the original config error.
+    return null;
+  }
+}
+
+function stripManagedMcpStartupGrace(config: string): string {
+  if (readRootMcpStartupGrace(config)?.value !== 3000) return config;
+  const lines = config.split("\n");
+  for (const [index, line] of lines.entries()) {
+    if (line.trimEnd() !== MANAGED_MCP_GRACE) continue;
+    const candidate = [...lines.slice(0, index), ...lines.slice(index + 1)].join("\n").trimEnd();
+    const rootGrace = readRootMcpStartupGrace(candidate);
+    // The marker can also occur inside user TOML, including multiline strings.
+    if (rootGrace && rootGrace.value === undefined) return candidate;
+  }
+  return config;
+}
+
 function readCodexMcpServerNames(config: string): Set<string> {
   const names = new Set<string>();
   for (const match of config.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([^\]\s#]+))\s*\]/gm)) {
@@ -365,6 +392,7 @@ function buildManagedMcpBlock(input: {
 
 export async function writeManagedCodexMcpConfig(input: {
   codexHome: string;
+  managedHome?: boolean;
   apiBaseUrl: string;
   gateways: ManagedCodexMcpGateway[];
 }): Promise<{ configPath: string; warnings: string[] }> {
@@ -374,14 +402,17 @@ export async function writeManagedCodexMcpConfig(input: {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw error;
   });
-  const unmanagedConfig = stripManagedMcpBlock(existing);
+  const base = stripManagedMcpBlock(existing);
+  const unmanagedConfig = input.managedHome ? stripManagedMcpStartupGrace(base) : base;
+  const rootGrace = input.managedHome ? readRootMcpStartupGrace(unmanagedConfig) : null;
+  const grace = rootGrace && rootGrace.value === undefined ? MANAGED_MCP_GRACE + "\n" : "";
   const { block, warnings } = buildManagedMcpBlock({
     gateways: input.gateways,
     apiBaseUrl: input.apiBaseUrl,
     existingNames: readCodexMcpServerNames(unmanagedConfig),
   });
   const next = input.gateways.length > 0
-    ? `${unmanagedConfig}${unmanagedConfig ? "\n\n" : ""}${block}\n`
+    ? `${grace}${unmanagedConfig}${unmanagedConfig ? "\n\n" : ""}${block}\n`
     : `${unmanagedConfig}${unmanagedConfig ? "\n" : ""}`;
   await fs.writeFile(configPath, next, { mode: 0o600 });
   await fs.chmod(configPath, 0o600);

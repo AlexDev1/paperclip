@@ -1039,6 +1039,59 @@ describe("evaluateCodexCredentialReadiness", () => {
     }
   });
 
+  it.each([
+    { managedHome: true, explicit: "", expected: "3000" },
+    { managedHome: true, explicit: '"mcp_optional_startup_grace_ms" = 0\n', expected: "0" },
+    { managedHome: false, explicit: "", expected: undefined },
+  ])("bounds optional MCP startup only for managed homes without an override: %j", async ({ managedHome, explicit, expected }) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-mcp-grace-"));
+    try {
+      const configPath = path.join(root, "config.toml");
+      const original = explicit + '[features]\nshell_snapshot = false\n';
+      await fs.writeFile(configPath, original);
+      const input = {
+        codexHome: root, managedHome, apiBaseUrl: "https://paperclip.example",
+        gateways: [{ name: "projects", endpointPath: "/mcp", bearerToken: "fixture" }],
+      };
+      await writeManagedCodexMcpConfig(input);
+      await writeManagedCodexMcpConfig(input);
+      const config = await fs.readFile(configPath, "utf8");
+      const settings = [...config.matchAll(/^"?mcp_optional_startup_grace_ms"?\s*=\s*(\d+)/gm)];
+      expect(settings.map(match => match[1])).toEqual(expected ? [expected] : []);
+      if (expected) expect(settings[0].index).toBeLessThan(config.indexOf("[features]"));
+      // Provider routing can prepend a root setting between invocations.
+      const provider = 'model_provider = "fixture"\n';
+      await fs.writeFile(configPath, provider + config);
+      await writeManagedCodexMcpConfig({ ...input, gateways: [] });
+      expect(await fs.readFile(configPath, "utf8")).toBe(provider + original);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    '[mcp_servers.user]\nstartup_timeout_sec = 2.5\nmcp_optional_startup_grace_ms = 0\n',
+    'developer_instructions = """\nmcp_optional_startup_grace_ms = 0\nmcp_optional_startup_grace_ms = 3000 # Paperclip managed MCP\n"""\n',
+  ])("adds root MCP grace without changing nested or literal text: %j", async (original) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-mcp-grace-"));
+    try {
+      const configPath = path.join(root, "config.toml");
+      const input = {
+        codexHome: root, managedHome: true, apiBaseUrl: "https://paperclip.example",
+        gateways: [{ name: "projects", endpointPath: "/mcp", bearerToken: "fixture" }],
+      };
+      await fs.writeFile(configPath, original);
+      await writeManagedCodexMcpConfig(input);
+      await writeManagedCodexMcpConfig(input);
+      const config = await fs.readFile(configPath, "utf8");
+      expect(config.startsWith("mcp_optional_startup_grace_ms = 3000 # Paperclip managed MCP\n" + original)).toBe(true);
+      await writeManagedCodexMcpConfig({ ...input, gateways: [] });
+      expect(await fs.readFile(configPath, "utf8")).toBe(original);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("restricts permissions on an existing managed MCP config", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-mcp-config-"));
     try {
@@ -1124,8 +1177,12 @@ describe("stageCodexHomeForSync", () => {
   it.each([
     { extraArgs: ["--profile", "selected"], args: ["--profile", "ignored"], expectedModel: "selected-model" },
     { extraArgs: ["--full-auto"], args: ["--profile", "ignored"], expectedModel: undefined },
+    { extraArgs: ["--full-auto"], args: ["--profile", "ignored"], expectedModel: undefined, version: "0.177.4" },
+    { extraArgs: ["--full-auto"], args: ["--profile", "ignored"], expectedModel: undefined, version: "0.178.0" },
+    { extraArgs: ["--full-auto"], args: ["--profile", "ignored"], expectedModel: undefined, version: "0.178.0-alpha.1", qualified: false },
+    { extraArgs: ["--full-auto"], args: ["--profile", "ignored"], expectedModel: undefined, version: "0.179.0", qualified: false },
     { extraArgs: [], args: ["--profile", "legacy"], expectedModel: "legacy-model" },
-  ])("uses effective CLI arguments when materializing an export profile: %j", async ({ extraArgs, args, expectedModel }) => {
+  ])("uses effective CLI arguments when materializing an export profile: %j", async ({ extraArgs, args, expectedModel, version = "0.170.0", qualified = true }) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-profile-policy-"));
     const companyId = randomUUID();
     const home = path.join(root, "instances", "default", "companies", companyId, "codex-home");
@@ -1140,7 +1197,7 @@ describe("stageCodexHomeForSync", () => {
       const command = path.join(root, "fake-codex");
       await fs.writeFile(command, `#!${process.execPath}
 const fs = require("node:fs"), path = require("node:path");
-if (process.argv.includes("--version")) { console.log("codex-cli 0.170.0"); process.exit(0); }
+if (process.argv.includes("--version")) { console.log("codex-cli ${version}"); process.exit(0); }
 process.stdin.resume();
 process.stdin.on("end", () => {
   const argv = process.argv.slice(2), index = argv.indexOf("--profile");
@@ -1150,6 +1207,7 @@ process.stdin.on("end", () => {
   console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }));
 });
 `, { mode: 0o700 });
+      const stderr: string[] = [];
       const result = await executeCodex({
         runId: randomUUID(), agent: { id: randomUUID(), companyId, adapterType: "codex_local", name: "Profile fixture", adapterConfig: {} },
         runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null }, context: {}, config: { engine: "cli", command, cwd: root, extraArgs, args,
@@ -1157,10 +1215,16 @@ process.stdin.on("end", () => {
         observability: buildProviderObservabilityLaunch({ kind: "codex", companyId, agentId: "fixture-agent", revision: "revision", compatibilityKey: "fixture",
           enabled: true, capture: { userPrompts: true, assistantResponses: true, toolDetails: true, toolContent: true },
           logsEndpoint: "https://collector.example/v1/logs", tracesEndpoint: "https://collector.example/v1/traces", headers: {} }),
-        onLog: async () => {}, onMeta: async () => {},
+        onLog: async (stream, message) => { if (stream === "stderr") stderr.push(message); }, onMeta: async () => {},
       });
       expect(result.exitCode).toBe(0);
       const output = JSON.parse(await fs.readFile(captured, "utf8"));
+      if (!qualified) {
+        expect(output.argv).not.toContain("--profile");
+        expect(output.profile).toBeNull();
+        expect(stderr.join("")).toContain("Company observability was not applied");
+        return;
+      }
       expect(output.argv.filter((arg: string) => arg === "--profile")).toHaveLength(1);
       expect(output.profile.match(/^model = "([^"]+)"$/m)?.[1]).toBe(expectedModel);
       expect(output.profile).toContain("log_user_prompt = true");

@@ -149,6 +149,7 @@ exec /bin/cp "$@"
         expect(env.CODEX_HOME).toBe(native);
         expect(env.HOME).toBeUndefined();
         if (mode.includes("observability") && !mode.endsWith("_missing") && !mode.endsWith("_symlink")) expect(await readFile(path.join(native, `paperclip-observability-${calls === 0 ? "remote-auth" : "remote-auth-next"}.config.toml`), "utf8")).toContain("otel");
+        if (mode === "unqualified_observability") expect(args[2]).not.toContain("--profile");
         if (mode === "observability_profile_missing" || mode === "observability_profile_symlink") {
           expect(args[2]).toEqual(expect.arrayContaining(["--profile", "work", 'otel.exporter="none"']));
         }
@@ -162,6 +163,7 @@ exec /bin/cp "$@"
         }
         expect(await readFile(path.join(native, "auth.json"), "utf8")).toBe(calls === 0 ? "fixture-native-login" : "fixture-native-refreshed");
         const config = await readFile(path.join(native, "config.toml"), "utf8");
+        expect(config).not.toContain("mcp_optional_startup_grace_ms");
         if (mode !== "no_config") {
           expect(config).toContain('model = "native-model"');
           expect(config).toContain("https://native.example.test/mcp");

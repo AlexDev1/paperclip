@@ -125,6 +125,16 @@ Paperclip plays two roles in the MCP graph, and confusing them is the most commo
 
 Operators usually mean *gateway* when they say "MCP access governance". For Paperclip-managed local adapter runs, Paperclip writes adapter MCP config that points at named gateway endpoints with short-lived scoped bearer tokens. Policies, approvals, and the audit log only exist for calls that enter gateway mode.
 
+For the local Codex CLI adapter, Paperclip sets a shared three-second startup
+grace period for optional MCP servers when it supplies gateways in a managed
+Codex home. Codex can start the turn earlier once the servers are ready.
+An explicit root-level `mcp_optional_startup_grace_ms` takes precedence. A value
+of zero lets Codex wait for each server's `startup_timeout_sec` instead. A nested
+setting does not override the shared grace period. A server still starting after
+the grace period can be omitted from the first turn, and its per-server timeout
+still applies. The grace period leaves server requirements and tool permissions
+unchanged.
+
 Native assigned-tool responses larger than 500,000 encoded bytes are saved after gateway
 validation and redaction. The provider receives a bounded asset reference and
 uses `read_tool_result` to retrieve UTF-8 JSON pages. The entire result is preserved:

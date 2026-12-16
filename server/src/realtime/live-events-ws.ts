@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentApiKeys, companyMemberships, instanceUserRoles, heartbeatRuns, issues, projects } from "@paperclipai/db";
+import { agentApiKeys, authSessions, companyMemberships, instanceUserRoles, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
@@ -61,6 +61,7 @@ interface UpgradeContext {
   companyId: string;
   actorType: "board" | "agent";
   actorId: string;
+  browserSessionId?: string;
 }
 
 /** Cloud-proxied browser identity resolved from trusted x-paperclip-cloud-* headers. */
@@ -77,6 +78,33 @@ interface IncomingMessageWithContext extends IncomingMessage {
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
+}
+
+function safeErrorDiagnostics(err: unknown): Record<string, string | number> {
+  const value = typeof err === "object" && err !== null ? err as Record<string, unknown> : null;
+  const errorName = err instanceof Error ? err.name : typeof err;
+  const result: Record<string, string | number> = {
+    errorName: /^[a-z][a-z0-9_]{0,63}$/i.test(errorName) ? errorName : "Error",
+  };
+  if (typeof value?.code === "string" && /^[a-z0-9_-]{1,80}$/i.test(value.code)) result.errorCode = value.code;
+  if (typeof value?.status === "number" && Number.isInteger(value.status) && value.status >= 100 && value.status <= 599) result.status = value.status;
+  return result;
+}
+
+function safeUpgradePath(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    return new URL(rawUrl, "http://localhost").pathname;
+  } catch {
+    return rawUrl.split(/[?#]/, 1)[0] || undefined;
+  }
+}
+
+async function activeBrowserSessionIds(db: Db, sessionIds: string[]): Promise<Set<string>> {
+  if (!sessionIds.length) return new Set();
+  const rows = await db.select({ id: authSessions.id }).from(authSessions)
+    .where(and(inArray(authSessions.id, sessionIds), gt(authSessions.expiresAt, new Date())));
+  return new Set(rows.map(row => row.id));
 }
 
 function isWritableUpgradeSocket(socket: Duplex) {
@@ -101,7 +129,7 @@ function rejectUpgrade(socket: Duplex, statusLine: string, message: string) {
     socket.once("finish", () => closeUpgradeSocket(socket));
     socket.end(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n${safe}`);
   } catch (err) {
-    logger.warn({ err }, "failed to reject live websocket upgrade");
+    logger.warn({ ...safeErrorDiagnostics(err) }, "failed to reject live websocket upgrade");
     closeUpgradeSocket(socket);
   }
 }
@@ -191,7 +219,11 @@ async function authorizeUpgrade(
 
     const session = await opts.resolveSessionFromHeaders(headersFromIncomingMessage(req));
     const userId = session?.user?.id;
-    if (!userId) return null;
+    const sessionId = session?.session?.id;
+    if (!userId || !sessionId || session.session?.userId !== userId) return null;
+
+    const activeSessions = await activeBrowserSessionIds(db, [sessionId]);
+    if (!activeSessions.has(sessionId)) return null;
 
     const [roleRow, memberships] = await Promise.all([
       db
@@ -218,6 +250,7 @@ async function authorizeUpgrade(
       companyId,
       actorType: "board",
       actorId: userId,
+      browserSessionId: sessionId,
       actor: { type: "board", userId, source: "session", companyIds: memberships.map(m => m.companyId) },
     };
   }
@@ -267,6 +300,7 @@ export function setupLiveEventsWebSocketServer(
   const readActivityIdentity = createActivityToastIdentity(db);
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
+  const sessionByClient = new Map<WsSocket, { id: string }>();
 
   const pingInterval = setInterval(() => {
     for (const socket of wss.clients) {
@@ -278,6 +312,27 @@ export function setupLiveEventsWebSocketServer(
       socket.ping();
     }
   }, 30000);
+  pingInterval.unref();
+
+  const sessionRevalidationInterval = setInterval(() => {
+    const clients = [...sessionByClient.entries()];
+    if (!clients.length) return;
+    void activeBrowserSessionIds(db, clients.map(([, session]) => session.id))
+      .then(activeIds => {
+        for (const [socket, session] of clients) {
+          if (!activeIds.has(session.id) && socket.readyState === WebSocket.OPEN) {
+            socket.close(1008, "session expired or revoked");
+          }
+        }
+      })
+      .catch(err => {
+        logger.warn({ ...safeErrorDiagnostics(err) }, "live websocket session revalidation failed");
+        for (const [socket] of clients) {
+          if (socket.readyState === WebSocket.OPEN) socket.close(1011, "session verification failed");
+        }
+      });
+  }, 1000);
+  sessionRevalidationInterval.unref();
 
   wss.on("connection", (socket: WsSocket, req: IncomingMessage) => {
     const context = (req as IncomingMessageWithContext).paperclipUpgradeContext;
@@ -287,7 +342,21 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
+    async function sessionIsActive() {
+      if (!context!.browserSessionId) return true;
+      try {
+        return (await activeBrowserSessionIds(db, [context!.browserSessionId])).has(context!.browserSessionId);
+      } catch (err) {
+        logger.warn({ ...safeErrorDiagnostics(err), companyId: context!.companyId }, "live websocket session verification failed");
+        socket.close(1011, "session verification failed");
+        return false;
+      }
+    }
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
+      if (!(await sessionIsActive())) {
+        socket.close(1008, "session expired or revoked");
+        return null;
+      }
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
@@ -435,10 +504,10 @@ export function setupLiveEventsWebSocketServer(
         try {
           toastEligible = await taskToastEligible(db, visible,
             context.actor.type === "board" ? context.actor.userId ?? null : null);
-        } catch (err) { logger.warn({ err, companyId: context.companyId }, "task toast eligibility failed"); }
+        } catch (err) { logger.warn({ ...safeErrorDiagnostics(err), companyId: context.companyId }, "task toast eligibility failed"); }
         return { ...visible, toastEligible };
       },
-      onError: err => logger.warn({ err, companyId: context.companyId }, "live event authorization failed"),
+      onError: err => logger.warn({ ...safeErrorDiagnostics(err), companyId: context.companyId }, "live event authorization failed"),
     });
     const unsubscribe = subscribeCompanyLiveEvents(context.companyId, event => delivery.enqueue(event));
     const unsubscribeInvalidation = opts.subscribeInvalidation?.(context.companyId, delivery.requestResync);
@@ -448,6 +517,7 @@ export function setupLiveEventsWebSocketServer(
     });
     cleanupByClient.set(socket, () => { unsubscribe(); unsubscribeInvalidation?.(); delivery.dispose(); });
     aliveByClient.set(socket, true);
+    if (context.browserSessionId) sessionByClient.set(socket, { id: context.browserSessionId });
 
     socket.on("pong", () => {
       aliveByClient.set(socket, true);
@@ -458,15 +528,17 @@ export function setupLiveEventsWebSocketServer(
       if (cleanup) cleanup();
       cleanupByClient.delete(socket);
       aliveByClient.delete(socket);
+      sessionByClient.delete(socket);
     });
 
     socket.on("error", (err: Error) => {
-      logger.warn({ err, companyId: context.companyId }, "live websocket client error");
+      logger.warn({ ...safeErrorDiagnostics(err), companyId: context.companyId }, "live websocket client error");
     });
   });
 
   wss.on("close", () => {
     clearInterval(pingInterval);
+    clearInterval(sessionRevalidationInterval);
   });
 
   server.on("upgrade", (req, socket, head) => {
@@ -474,8 +546,9 @@ export function setupLiveEventsWebSocketServer(
       return;
     }
 
+    const logPath = safeUpgradePath(req.url);
     const onRawSocketError = (err: Error) => {
-      logger.warn({ err, path: req.url }, "live websocket upgrade socket error");
+      logger.warn({ ...safeErrorDiagnostics(err), path: logPath }, "live websocket upgrade socket error");
     };
     const cleanupRawSocketListeners = () => {
       socket.off("error", onRawSocketError);
@@ -524,7 +597,7 @@ export function setupLiveEventsWebSocketServer(
         });
       })
       .catch((err) => {
-        logger.error({ err, path: req.url }, "failed websocket upgrade authorization");
+        logger.error({ ...safeErrorDiagnostics(err), path: logPath }, "failed websocket upgrade authorization");
         rejectUpgrade(socket, "500 Internal Server Error", "upgrade failed");
       }));
   });

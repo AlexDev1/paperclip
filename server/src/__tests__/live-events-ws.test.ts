@@ -137,7 +137,7 @@ describe("setupLiveEventsWebSocketServer", () => {
     await flushPromises();
 
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error), path: "/api/companies/company-1/events/ws" }),
+      expect.objectContaining({ errorName: "Error", path: "/api/companies/company-1/events/ws" }),
       "live websocket upgrade socket error",
     );
     expect(socket.endedChunks).toEqual([]);
@@ -218,5 +218,24 @@ describe("setupLiveEventsWebSocketServer", () => {
 
     expect(resolveSessionFromHeaders).toHaveBeenCalledTimes(1);
     expect(socket.endedChunks[0]).toContain("403 Forbidden");
+  });
+
+  it("does not serialize the raw URL or authorization error message", async () => {
+    const server = new EventEmitter();
+    const socket = new FakeUpgradeSocket();
+    const secret = "session-cookie-secret-fixture";
+    setupLiveEventsWebSocketServer(server as never, {} as never, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => { throw new Error(`failed for ${secret}`); },
+    });
+
+    server.emit("upgrade", createUpgradeRequest({ url: `/api/companies/company-1/events/ws?token=${secret}` }), socket as unknown as Duplex, Buffer.alloc(0));
+    await flushPromises();
+
+    const logged = JSON.stringify(vi.mocked(logger.error).mock.calls);
+    expect(logged).not.toContain(secret);
+    expect(logged).not.toContain("?token=");
+    expect(logged).toContain("Error");
+    expect(logged).toContain("company-1");
   });
 });

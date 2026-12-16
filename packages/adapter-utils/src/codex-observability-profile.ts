@@ -3,6 +3,8 @@ import path from "node:path";
 import { parse, stringify } from "smol-toml";
 import type { ProviderObservabilityLaunch } from "./agent-observability.js";
 
+export { parse as parseCodexConfig };
+
 export function selectedCodexProfile(args: readonly string[]): string | undefined {
   const names: string[] = [];
   for (let i = 0; i < args.length; i++) {
