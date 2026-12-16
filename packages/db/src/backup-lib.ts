@@ -1,5 +1,5 @@
 import { connectPostgres } from "./postgres-connection.js";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, linkSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
@@ -670,6 +670,28 @@ function createBufferedGzipTextFileWriter(filePath: string, maxBufferedBytes = D
   return createBufferedGzipTextWriter(createWriteStream(filePath), maxBufferedBytes);
 }
 
+type BackupPublishOperations = {
+  openFile: typeof openFile;
+  link: typeof linkSync;
+  unlink: typeof unlinkSync;
+};
+
+export async function publishBackupFile(
+  temporaryFile: string,
+  backupFile: string,
+  operations: BackupPublishOperations = { openFile, link: linkSync, unlink: unlinkSync },
+): Promise<void> {
+  const file = await operations.openFile(temporaryFile, "r+");
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  // A hard link gives no-clobber publication: an existing checkpoint is never replaced.
+  operations.link(temporaryFile, backupFile);
+  operations.unlink(temporaryFile);
+}
+
 export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
   const filenamePrefix = opts.filenamePrefix ?? "paperclip";
   const retention = opts.retention;
@@ -691,6 +713,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // second checkpoint must never overwrite the first verified recovery point.
   const checkpointSuffix = opts.verifyBeforePrune ? `-${randomUUID()}` : "";
   const backupFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql.gz`);
+  const temporaryFile = resolve(opts.backupDir, `.${basename(backupFile)}.${randomUUID()}.tmp`);
   let writer: GzipTextWriter | null = null;
 
   try {
@@ -701,13 +724,13 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         await closeSql();
         await runPgDumpBackup({
           connectionString: opts.connectionString,
-          backupFile,
+          backupFile: temporaryFile,
           connectTimeout,
         });
         dumped = true;
       } catch (error) {
-        if (existsSync(backupFile)) {
-          try { unlinkSync(backupFile); } catch { /* ignore */ }
+        if (existsSync(temporaryFile)) {
+          try { unlinkSync(temporaryFile); } catch { /* ignore */ }
         }
         if (backupEngine === "pg_dump") {
           throw error;
@@ -720,8 +743,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         // Only an engine failure can select the JavaScript fallback. Once
         // pg_dump succeeds, archive verification or persistence failures
         // must retain their original error and must not reuse a closed writer.
-        const sizeBytes = statSync(backupFile).size;
-        await opts.verifyBeforePrune?.(backupFile);
+        const sizeBytes = statSync(temporaryFile).size;
+        await opts.verifyBeforePrune?.(temporaryFile);
+        await publishBackupFile(temporaryFile, backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
         return { backupFile, sizeBytes, prunedCount };
       }
@@ -729,7 +753,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await sql`SELECT 1`;
 
-    writer = createBufferedGzipTextFileWriter(backupFile);
+    writer = createBufferedGzipTextFileWriter(temporaryFile);
     const emit = (line: string) => writer!.emit(line);
     const emitStatement = async (statement: string) => {
       await emit(statement);
@@ -1205,8 +1229,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await writer.close();
 
-    const sizeBytes = statSync(backupFile).size;
-    await opts.verifyBeforePrune?.(backupFile);
+    const sizeBytes = statSync(temporaryFile).size;
+    await opts.verifyBeforePrune?.(temporaryFile);
+    await publishBackupFile(temporaryFile, backupFile);
     const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
 
     return {
@@ -1216,8 +1241,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     };
   } catch (error) {
     await writer?.abort();
-    if (existsSync(backupFile)) {
-      try { unlinkSync(backupFile); } catch { /* ignore */ }
+    if (existsSync(temporaryFile)) {
+      try { unlinkSync(temporaryFile); } catch { /* ignore */ }
     }
     throw error;
   } finally {

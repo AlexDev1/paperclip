@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
 import * as postgresConnection from "./postgres-connection.js";
-import { createBufferedGzipTextWriter, createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
+import { createBufferedGzipTextWriter, createBufferedTextFileWriter, publishBackupFile, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -65,6 +65,38 @@ afterEach(async () => {
 }, 60_000);
 
 describe("database backup writers", () => {
+  it("publishes a synced temporary archive without replacing an existing checkpoint", async () => {
+    const tempDir = createTempDir("paperclip-publish-");
+    const temporaryFile = path.join(tempDir, ".archive.tmp");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    fs.writeFileSync(temporaryFile, "new archive");
+    fs.writeFileSync(backupFile, "previous checkpoint");
+
+    await expect(publishBackupFile(temporaryFile, backupFile)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(fs.readFileSync(backupFile, "utf8")).toBe("previous checkpoint");
+    expect(fs.readFileSync(temporaryFile, "utf8")).toBe("new archive");
+  });
+
+  it("retains the temporary archive when sync or publication fails", async () => {
+    const tempDir = createTempDir("paperclip-publish-failure-");
+    const temporaryFile = path.join(tempDir, ".archive.tmp");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    fs.writeFileSync(temporaryFile, "new archive");
+    const syncFailure = new Error("synthetic sync failure");
+    const open = async (...args: Parameters<typeof fs.promises.open>) => {
+      const file = await fs.promises.open(...args);
+      return { sync: async () => { throw syncFailure; }, close: () => file.close() };
+    };
+
+    await expect(publishBackupFile(temporaryFile, backupFile, {
+      openFile: open as typeof fs.promises.open,
+      link: fs.linkSync,
+      unlink: fs.unlinkSync,
+    })).rejects.toBe(syncFailure);
+    expect(fs.existsSync(temporaryFile)).toBe(true);
+    expect(fs.existsSync(backupFile)).toBe(false);
+  });
+
   it("preserves line boundaries across buffered flushes", async () => {
     const tempDir = createTempDir("paperclip-buffered-writer-");
     const outputPath = path.join(tempDir, "backup.sql");
