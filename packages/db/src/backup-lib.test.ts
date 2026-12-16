@@ -97,6 +97,25 @@ describe("database backup writers", () => {
     expect(fs.existsSync(backupFile)).toBe(false);
   });
 
+  it.each(["link", "unlink"] as const)("handles a synthetic %s failure without deleting the prior checkpoint", async stage => {
+    const tempDir = createTempDir(`paperclip-publish-${stage}-`);
+    const temporaryFile = path.join(tempDir, ".archive.tmp");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    const previousFile = path.join(tempDir, "archive-previous.sql.gz");
+    fs.writeFileSync(temporaryFile, "new archive");
+    fs.writeFileSync(previousFile, "previous checkpoint");
+    const failure = Object.assign(new Error(`synthetic ${stage} failure`), { code: `E${stage.toUpperCase()}` });
+
+    await expect(publishBackupFile(temporaryFile, backupFile, {
+      openFile: fs.promises.open,
+      link: stage === "link" ? () => { throw failure; } : fs.linkSync,
+      unlink: stage === "unlink" ? () => { throw failure; } : fs.unlinkSync,
+    })).rejects.toBe(failure);
+    expect(fs.readFileSync(previousFile, "utf8")).toBe("previous checkpoint");
+    expect(fs.existsSync(temporaryFile)).toBe(stage === "link");
+    expect(fs.existsSync(backupFile)).toBe(stage === "unlink");
+  });
+
   it("preserves line boundaries across buffered flushes", async () => {
     const tempDir = createTempDir("paperclip-buffered-writer-");
     const outputPath = path.join(tempDir, "backup.sql");
