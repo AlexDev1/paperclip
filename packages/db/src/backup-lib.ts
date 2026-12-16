@@ -4,7 +4,6 @@ import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
-import { once } from "node:events";
 import type { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
@@ -546,17 +545,69 @@ type GzipTextWriter = {
 export function createBufferedGzipTextWriter(output: Writable, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES): GzipTextWriter {
   const flushThreshold = Math.max(1, Math.trunc(maxBufferedBytes));
   const gzip = createGzip();
+  let pipelineError: unknown;
+  const recordPipelineError = (error: unknown) => {
+    pipelineError ??= error;
+  };
+  gzip.on("error", recordPipelineError);
+  output.on("error", recordPipelineError);
   const pipelinePromise = pipeline(gzip, output);
-  // The promise is also awaited by close/write failures; mark it handled while
-  // the producer is still generating SQL so a fast stream failure is not lost.
-  void pipelinePromise.catch(() => {});
+  void pipelinePromise.catch(recordPipelineError);
   let bufferedLines: string[] = [];
   let bufferedBytes = 0;
   let firstChunk = true;
   let closed = false;
 
+  const throwIfUnavailable = () => {
+    if (pipelineError !== undefined) throw pipelineError;
+    if (gzip.destroyed || output.destroyed) {
+      throw new Error("Gzip backup stream closed before the SQL writer finished");
+    }
+  };
+
+  const waitForDrain = (): Promise<void> => new Promise((resolve, reject) => {
+    const cleanup = () => {
+      gzip.off("drain", onDrain);
+      gzip.off("error", onError);
+      gzip.off("close", onClose);
+      output.off("error", onError);
+      output.off("close", onClose);
+    };
+    const onDrain = () => {
+      cleanup();
+      try {
+        throwIfUnavailable();
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(pipelineError ?? error);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(pipelineError ?? new Error("Gzip backup stream closed before drain"));
+    };
+
+    gzip.once("drain", onDrain);
+    gzip.once("error", onError);
+    gzip.once("close", onClose);
+    output.once("error", onError);
+    output.once("close", onClose);
+    try {
+      throwIfUnavailable();
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
+  });
+
   const write = async (chunk: string | Buffer): Promise<void> => {
-    if (!gzip.write(chunk)) await once(gzip, "drain");
+    throwIfUnavailable();
+    if (!gzip.write(chunk)) await waitForDrain();
+    throwIfUnavailable();
   };
 
   const flush = async (): Promise<void> => {
@@ -572,6 +623,7 @@ export function createBufferedGzipTextWriter(output: Writable, maxBufferedBytes 
 
   const ensureOpen = () => {
     if (closed) throw new Error("Cannot write to closed gzip backup stream");
+    throwIfUnavailable();
   };
 
   return {
@@ -593,13 +645,15 @@ export function createBufferedGzipTextWriter(output: Writable, maxBufferedBytes 
     },
     async close() {
       if (closed) return;
+      throwIfUnavailable();
       await flush();
+      throwIfUnavailable();
       closed = true;
       gzip.end();
       await pipelinePromise;
     },
     async abort() {
-      if (closed) return;
+      if (closed && pipelineError === undefined) return;
       closed = true;
       bufferedLines = [];
       bufferedBytes = 0;
