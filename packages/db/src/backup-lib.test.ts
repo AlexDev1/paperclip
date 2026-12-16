@@ -6,6 +6,7 @@ import { Writable } from "node:stream";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
+import * as postgresConnection from "./postgres-connection.js";
 import { createBufferedGzipTextWriter, createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
@@ -212,15 +213,16 @@ describe("runDatabaseBackup", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("keeps auto INSERT and COPY output byte-compatible without an intermediate SQL file", async () => {
-    const connectionString = await createTempDatabase();
-    const backupDir = createTempDir("stream-backup-compat-");
-    const source = postgres(connectionString, { max: 1, onnotice: () => {} });
+    let source: ReturnType<typeof postgres> | undefined;
     const backupTime = new Date("2026-06-07T08:09:10.000Z");
-    const previousTime = new Date();
     let observations = 0;
     let intermediateSqlObserved = false;
     let poll: ReturnType<typeof setInterval> | undefined;
     try {
+      const clusterConnectionString = await createTempDatabase();
+      const connectionString = await createSiblingDatabase(clusterConnectionString, "paperclip_stream_backup_source");
+      const backupDir = createTempDir("stream-backup-compat-");
+      source = postgres(connectionString, { max: 1, onnotice: () => {} });
       await source.unsafe(`
         CREATE SCHEMA cmp_stream;
         CREATE TABLE cmp_stream.a_nullified (value text);
@@ -299,28 +301,44 @@ describe("runDatabaseBackup", () => {
       expect(fs.readdirSync(backupDir).some(name => name.endsWith(".sql") && !name.endsWith(".sql.gz"))).toBe(false);
     } finally {
       if (poll) clearInterval(poll);
-      vi.setSystemTime(previousTime);
-      await source.end();
+      vi.useRealTimers();
+      await source?.end();
     }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("returns a gzip output failure and releases the SQL connection before the first flush", async () => {
-    const connectionString = await createTempDatabase();
-    const backupDir = createTempDir("stream-output-error-");
-    const setup = postgres(connectionString, { max: 1, onnotice: () => {} });
-    await setup.unsafe("CREATE TABLE public.stream_output_failure (value text)");
-    await setup.end();
-
     const backupTime = new Date("2026-06-07T08:09:10.000Z");
-    const previousTime = new Date();
-    vi.setSystemTime(backupTime);
-    const pad = (value: number) => String(value).padStart(2, "0");
-    const timestamp = `${backupTime.getFullYear()}${pad(backupTime.getMonth() + 1)}${pad(backupTime.getDate())}`
-      + `-${pad(backupTime.getHours())}${pad(backupTime.getMinutes())}${pad(backupTime.getSeconds())}`;
-    const blockedOutputPath = path.join(backupDir, `stream-output-error-${timestamp}.sql.gz`);
-    fs.mkdirSync(blockedOutputPath);
-
+    let restoreConnectSpy: (() => void) | undefined;
+    let backupSqlEnded = false;
     try {
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("stream-output-error-");
+      const setup = postgres(connectionString, { max: 1, onnotice: () => {} });
+      try {
+        await setup.unsafe("CREATE TABLE public.stream_output_failure (value text)");
+      } finally {
+        await setup.end();
+      }
+
+      vi.setSystemTime(backupTime);
+      const pad = (value: number) => String(value).padStart(2, "0");
+      const timestamp = `${backupTime.getFullYear()}${pad(backupTime.getMonth() + 1)}${pad(backupTime.getDate())}`
+        + `-${pad(backupTime.getHours())}${pad(backupTime.getMinutes())}${pad(backupTime.getSeconds())}`;
+      const blockedOutputPath = path.join(backupDir, `stream-output-error-${timestamp}.sql.gz`);
+      fs.mkdirSync(blockedOutputPath);
+
+      const connectPostgres = postgresConnection.connectPostgres;
+      const connectSpy = vi.spyOn(postgresConnection, "connectPostgres").mockImplementation((...args) => {
+        const sql = connectPostgres(...args);
+        const end = sql.end.bind(sql);
+        sql.end = (...endArgs) => {
+          backupSqlEnded = true;
+          return end(...endArgs);
+        };
+        return sql;
+      });
+      restoreConnectSpy = () => connectSpy.mockRestore();
+
       const failure = await runDatabaseBackup({
         connectionString,
         backupDir,
@@ -329,15 +347,11 @@ describe("runDatabaseBackup", () => {
         retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
       }).then(() => null, error => error);
       expect(failure).toMatchObject({ code: "EISDIR" });
-
-      const probe = postgres(connectionString, { max: 1, onnotice: () => {} });
-      try {
-        expect(await probe`SELECT 1 AS available`).toEqual([{ available: 1 }]);
-      } finally {
-        await probe.end();
-      }
+      // This assertion fails if runDatabaseBackup stops calling closeSql in its finally block.
+      expect(backupSqlEnded).toBe(true);
     } finally {
-      vi.setSystemTime(previousTime);
+      restoreConnectSpy?.();
+      vi.useRealTimers();
     }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
