@@ -16,7 +16,8 @@ async function api(path, method = "GET", data, headers = {}) {
 
 const issues = await api(`/companies/${companyId}/issues`);
 const root = issues.find((issue) => issue.id === rootId);
-const child = issues.find((issue) => issue.parentId === rootId && issue.status !== "done");
+const childIssue = issues.find((issue) => issue.parentId === rootId);
+const child = childIssue?.status === "done" ? undefined : childIssue;
 const childInteractions = role === "Lead" && child ? await api(`/issues/${child.id}/interactions`) : [];
 const addressed = childInteractions.some((entry) => entry.status === "pending" && entry.addresseeAgentId === agentId);
 const task = child && (child.assigneeAgentId === agentId || addressed) ? child : root;
@@ -34,16 +35,15 @@ const question = (target, prompt) => api(issuePath + "/interactions", "POST", {
     options: [{ id: "ok", label: "Continue" }] }] },
 });
 
-if (task.assigneeAgentId !== agentId) {
-  const interactions = await api(issuePath + "/interactions");
-  for (const entry of interactions) {
-    if (entry.kind === "ask_user_questions" && entry.status === "pending" && entry.addresseeAgentId === agentId) {
-      await api(issuePath + `/interactions/${entry.id}/respond`, "POST", {
-        answers: [{ questionId: "scope", optionIds: ["ok"] }],
-      });
-    }
-  }
-} else {
+const interactions = await api(issuePath + "/interactions");
+const addressedQuestion = interactions.find((entry) =>
+  entry.kind === "ask_user_questions" && entry.status === "pending" && entry.addresseeAgentId === agentId);
+if (addressedQuestion) {
+  await api(issuePath + `/interactions/${addressedQuestion.id}/respond`, "POST", {
+    answers: [{ questionId: "scope", optionIds: ["ok"] }],
+  });
+}
+if (task.assigneeAgentId === agentId) {
   await api(issuePath + "/checkout", "POST", { agentId, expectedStatuses: [task.status] });
   if (role === "PM") {
     if (has("Lead", "QA confirmed the corrected work.")) {
@@ -71,12 +71,9 @@ if (task.assigneeAgentId !== agentId) {
       ? `Approved revision ${plan.latestRevisionId}`
       : "Architect requested a QA acceptance criterion.");
   } else if (role === "Lead" && !task.parentId) {
-    if (comments.some((comment) => comment.body === "QA child completed. Continue.")) {
-      const interactions = await api(issuePath + "/interactions");
+    if (childIssue?.status === "done") {
       if (interactions.length === 0) await question("PM", "Should the final report include the QA correction?");
-      else if (interactions.some((entry) => entry.status === "answered")) {
-        await assign("PM", "QA confirmed the corrected work.");
-      }
+      await assign("PM", "QA confirmed the corrected work.");
     } else if (!has("Lead", "Lead delegated implementation.")) {
       const childIssue = await api(`/companies/${companyId}/issues`, "POST", {
         title: "Implement and verify the change", parentId: issueId, assigneeAgentId: agents.Dev, status: "todo",
@@ -84,9 +81,9 @@ if (task.assigneeAgentId !== agentId) {
       await update({ status: "blocked", blockedByIssueIds: [childIssue.id], comment: "Lead delegated implementation." });
     }
   } else if (role === "Dev") {
-    const interactions = await api(issuePath + "/interactions");
     if (!interactions.some((entry) => entry.kind === "ask_user_questions")) {
       await question("Lead", "Is the scope limited to this child task?");
+      await assign("Lead", "Dev requested scope clarification.");
     } else if (interactions.some((entry) => entry.kind === "ask_user_questions" && entry.status === "answered")) {
       await assign("Reviewer", has("QA", "QA requested a correction.") ? "Dev corrected the defect." : "Dev implemented the change.");
     }
@@ -96,6 +93,10 @@ if (task.assigneeAgentId !== agentId) {
     if (has("Reviewer", "Reviewer verified the correction.")) await assign("Lead", "QA verified the correction.");
     else await assign("Dev", "QA requested a correction.");
   } else if (role === "Lead") {
-    await update({ status: "done", comment: "Lead accepted the verified child." });
+    if (has("QA", "QA verified the correction.")) {
+      await update({ status: "done", comment: "Lead accepted the verified child." });
+    } else {
+      await assign("Dev", "Lead returned the clarified task to Dev.");
+    }
   }
 }
