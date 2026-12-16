@@ -1713,8 +1713,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
               prompt: "Which priority should we use?",
               selectionMode: "single",
               required: true,
-              // The shared contract defaults omission to a closed question.
-              // Native provider buttons must match that canonical shape.
+              allowOther: false,
               options: [
                 { id: "high", label: "High" },
                 { id: "normal", label: "Normal" },
