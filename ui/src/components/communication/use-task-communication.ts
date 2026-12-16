@@ -6,8 +6,9 @@ import { reportIsPending } from "./CommunicationReportList";
 export function useTaskCommunication(taskId: string, companyId: string, conversation: boolean, enabled = true) {
   const client = useQueryClient();
   const queryKey = ["communication", "subject", taskId, conversation] as const;
+  const canRead = enabled && !!taskId && !taskId.startsWith("chat:");
   const query = useQuery({
-    enabled,
+    enabled: canRead,
     queryKey,
     queryFn: () => communicationApi.task(taskId, conversation),
     staleTime: 15_000,
@@ -15,8 +16,8 @@ export function useTaskCommunication(taskId: string, companyId: string, conversa
     retry: false,
   });
   useCompanyLiveEvent((event) => {
-    if (enabled && event.companyId === companyId && event.type === "activity.logged" && event.payload.issueId === taskId
-        && typeof event.payload.action === "string" && (event.payload.action.startsWith("communication.") || event.payload.action === "work_contract.revised")) {
+    if (canRead && event.companyId === companyId && event.type === "activity.logged" && event.payload.issueId === taskId
+        && typeof event.payload.action === "string" && event.payload.action.startsWith("communication.")) {
       void client.invalidateQueries({ queryKey });
     }
   });

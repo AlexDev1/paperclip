@@ -413,7 +413,13 @@ test("PM, Architect, Lead, Dev, Reviewer и QA выполняют маршрут
     expect.objectContaining({ body: "QA verified the correction.", authorAgentId: agents.QA }),
     expect.objectContaining({ body: "Lead accepted the verified child.", authorAgentId: agents.Lead }),
   ]));
-  await request.post(f.url + "/comments", { data: { body: "QA child completed. Continue.", resume: true } }).then(json);
+  const resume = await request.patch(f.url, {
+    data: { status: "in_progress", comment: "QA child completed. Continue." },
+  }).then(json);
+  expect(resume.assigneeAgentId).toBe(agents.Lead);
+  await request.post(`/api/agents/${agents.Lead}/wakeup`, {
+    data: { source: "on_demand", reason: "qa_return", payload: { issueId: f.issue.id } },
+  }).then(json);
   await expect.poll(async () => (await request.get(f.url).then(json)).status, { timeout: 30_000 }).toBe("done");
   const plan = await request.get(f.url + "/documents/plan").then(json);
   const rootComments = await request.get(f.url + "/comments").then(json);

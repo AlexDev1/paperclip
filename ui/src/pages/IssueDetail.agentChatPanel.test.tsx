@@ -308,6 +308,9 @@ function installMockFetch() {
     if (pathname === `/api/issues/${BASE_ISSUE.id}/inbox-archive`) {
       return json({ id: BASE_ISSUE.id, archivedAt: "2026-08-01T11:00:00Z" });
     }
+    if (method === "GET" && /^\/api\/(issues|conversations)\/[^/]+\/communication$/.test(pathname)) {
+      return json({ policy: { mode: "off" }, reports: [] });
+    }
     if (/^\/api\/issues\/[^/]+\/recent-comments$/.test(pathname)) {
       return json({ comments: [], hasMore: false, latestCommentId: null });
     }

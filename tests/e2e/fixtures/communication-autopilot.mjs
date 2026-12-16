@@ -78,10 +78,10 @@ if (task.assigneeAgentId !== agentId) {
         await assign("PM", "QA confirmed the corrected work.");
       }
     } else if (!has("Lead", "Lead delegated implementation.")) {
-      await api(`/companies/${companyId}/issues`, "POST", {
+      const childIssue = await api(`/companies/${companyId}/issues`, "POST", {
         title: "Implement and verify the change", parentId: issueId, assigneeAgentId: agents.Dev, status: "todo",
       });
-      await api(issuePath + "/comments", "POST", { body: "Lead delegated implementation." });
+      await update({ status: "blocked", blockedByIssueIds: [childIssue.id], comment: "Lead delegated implementation." });
     }
   } else if (role === "Dev") {
     const interactions = await api(issuePath + "/interactions");
