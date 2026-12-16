@@ -83,19 +83,23 @@ test("creates, changes, groups, and filters the four task priorities", async ({ 
   await page.keyboard.press("Escape");
   await expect(page.locator('[data-slot="task-row-title"]').filter({ hasText: /^Priority / })).toHaveText(["Priority default task"]);
   await page.getByRole("button", { name: "Board view", exact: true }).click();
-  await expect(page.getByText("Priority default task", { exact: true })).toBeVisible();
-  await expect(page.getByRole("img", { name: high, exact: true })).toBeVisible();
-  await expect(page.getByText("Priority critical task", { exact: true })).toHaveCount(0);
+  const board = page.getByRole("region", { name: "Task board columns", exact: true });
+  await expect(board.getByRole("link", { name: /Priority default task/ })).toBeVisible();
+  await expect(board.getByRole("img", { name: high, exact: true })).toBeVisible();
+  await expect(board.getByRole("link", { name: /Priority critical task/ })).toHaveCount(0);
 
   await page.goto(`/${company.issuePrefix}/search?q=Priority`);
+  const issueResults = page.locator('[data-result-type="issue"]');
+  const criticalResult = issueResults.filter({ hasText: "Priority critical task" });
+  await expect(criticalResult).toBeVisible();
   await page.getByRole("button", { name: "Filter by Priority", exact: true }).click();
   for (const label of [critical, high, medium, low]) {
     await expect(page.getByText(label, { exact: true })).toBeVisible();
   }
   await page.getByText(high, { exact: true }).click();
   await page.keyboard.press("Escape");
-  await expect(page.getByText("Priority default task", { exact: true })).toBeVisible();
-  await expect(page.getByText("Priority critical task", { exact: true })).toHaveCount(0);
+  await expect(issueResults.filter({ hasText: "Priority default task" })).toBeVisible();
+  await expect(criticalResult).toHaveCount(0);
 
   await page.goto(`/${company.issuePrefix}/dashboard`);
   await expect(page.getByText("Tasks by Priority", { exact: true })).toBeVisible();
