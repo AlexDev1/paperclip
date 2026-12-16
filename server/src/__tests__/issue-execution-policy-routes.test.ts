@@ -401,6 +401,8 @@ describe("issue execution policy routes", () => {
     { status: "done" }, { status: "cancelled" }, { title: "Changed" },
     { assigneeAgentId: "33333333-3333-4333-8333-333333333333" },
     { comment: "Start work" }, { interrupt: true }, { executionPolicy: null },
+    { expectedExecutionStageId: "11111111-1111-4111-8111-111111111111" },
+    { expectedExecutionStageAttemptId: "22222222-2222-4222-8222-222222222222" },
   ])("rejects mixed version-guarded promotions before execution effects: %j", async (fields) => {
     const res = await request(await createApp()).patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
       .send({ status: "todo", expectedStatusVersion: 0, ...fields });
