@@ -413,7 +413,6 @@ test("PM, Architect, Lead, Dev, Reviewer и QA выполняют маршрут
     expect.objectContaining({ body: "QA verified the correction.", authorAgentId: agents.QA }),
     expect.objectContaining({ body: "Lead accepted the verified child.", authorAgentId: agents.Lead }),
   ]));
-  await request.post(f.url + "/comments", { data: { body: "QA child completed. Continue.", resume: true } }).then(json);
   await expect.poll(async () => (await request.get(f.url).then(json)).status, { timeout: 30_000 }).toBe("done");
   const plan = await request.get(f.url + "/documents/plan").then(json);
   const rootComments = await request.get(f.url + "/comments").then(json);
