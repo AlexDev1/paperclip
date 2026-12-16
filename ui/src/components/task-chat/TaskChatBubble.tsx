@@ -18,6 +18,8 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
+import { QuestionResponseSummary } from "./QuestionAnswerValue";
+import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import {
   ImageGalleryModal,
@@ -160,6 +162,8 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
+  const questions = item.questionReceipt && questionSetForInteraction(item.questionReceipt);
+  const response = item.questionReceipt && questions && questionResponseForInteraction(item.questionReceipt, questions);
   const human = item.author === "human";
   const ownMessage = human && item.isCurrentUser === true;
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
@@ -176,10 +180,17 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
-      <MarkdownBody className={cn("chat-message-markdown", ownMessage && "paperclip-markdown-on-accent")}
-        softBreaks linkIssueReferences onImageClick={onImageClick}>
-        {text}
-      </MarkdownBody>
+      {questions && response ? (
+        <div data-testid="question-answer-receipt" className="grid gap-2">
+          <p>Answered questions</p>
+          <QuestionResponseSummary onAccent={ownMessage} questionSet={questions} response={response} />
+        </div>
+      ) : (
+        <MarkdownBody className={cn("chat-message-markdown", ownMessage && "paperclip-markdown-on-accent")}
+          softBreaks linkIssueReferences onImageClick={onImageClick}>
+          {text}
+        </MarkdownBody>
+      )}
       {children}
     </div>
   );
@@ -258,8 +269,8 @@ function TaskChatBubbleContent({
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
   const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    extractAttachmentRefs(item.text);
-  const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
+    item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
+  const embeddedImageRefs = item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
   const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(

@@ -934,4 +934,34 @@ describe("structured parity fields on canonical issue and comment validators", (
     );
     expect(jsonSchema).toMatchObject({ type: "object" });
   });
+
+  it("validates expectedExecutionStageId and expectedExecutionStageAttemptId on updateIssueSchema", () => {
+    const stageId = "11111111-1111-4111-8111-111111111111";
+    const attemptId = "22222222-2222-4222-8222-222222222222";
+    const parsed = updateIssueSchema.parse({
+      status: "done",
+      comment: "Approved",
+      expectedExecutionStageId: stageId,
+      expectedExecutionStageAttemptId: attemptId,
+    });
+    expect(parsed.expectedExecutionStageId).toBe(stageId);
+    expect(parsed.expectedExecutionStageAttemptId).toBe(attemptId);
+    expect(
+      updateIssueSchema.parse({
+        status: "done",
+        comment: "Approved",
+        expectedExecutionStageId: stageId,
+        expectedExecutionStageAttemptId: null,
+      }),
+    ).toMatchObject({ expectedExecutionStageId: stageId, expectedExecutionStageAttemptId: null });
+    expect(updateIssueSchema.parse({}).expectedExecutionStageId).toBeUndefined();
+    expect(updateIssueSchema.parse({}).expectedExecutionStageAttemptId).toBeUndefined();
+    expect(
+      updateIssueSchema.safeParse({ expectedExecutionStageId: "not-a-guid" }).success,
+    ).toBe(false);
+    expect(
+      updateIssueSchema.safeParse({ expectedExecutionStageAttemptId: "not-a-guid" }).success,
+    ).toBe(false);
+
+  });
 });

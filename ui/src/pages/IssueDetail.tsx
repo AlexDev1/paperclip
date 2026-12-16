@@ -279,6 +279,11 @@ import {
   IssueMonitorComposerStrip,
   hasVisibleMonitorSurface,
 } from "../components/IssueMonitorBanner";
+import { ExecutionStageDecisionCard } from "../components/ExecutionStageDecisionCard";
+import {
+  getPendingExecutionStageForUser,
+  statusRequiresExecutionStageDecision,
+} from "../lib/issue-execution-policy";
 import { IssueScheduledRetryCard } from "../components/IssueScheduledRetryCard";
 import { ExternallyConnectedTaskBanner } from "../components/chat/ExternallyConnectedTaskBanner";
 import {
@@ -485,6 +490,7 @@ type ActionableIssueThreadInteraction =
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
 type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
+  questionReceipt?: AskUserQuestionsInteraction;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -2167,6 +2173,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           return [
             {
               id: `interaction-response:${interaction.id}`,
+              ...(interaction.kind === "ask_user_questions" ? { questionReceipt: interaction } : {}),
               companyId: interaction.companyId,
               issueId: interaction.issueId,
               authorType: interaction.resolvedByAgentId ? "agent" : "user",
@@ -4672,7 +4679,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const updateIssueMutation = useUpdateIssueMutation({
     companyId: selectedCompanyId,
     onSuccess: ({
-      comment: _comment,
+      comment,
       changes: _changes,
       blockedByIssueIds: _blockedByIssueIds,
       ...nextIssue
@@ -4684,9 +4691,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (nextIssue.identifier) issueRefs.add(nextIssue.identifier);
       mergeIssueResponseIntoCaches(issueRefs, nextIssue);
       recordLocalTaskActivity(nextIssue);
+      if (comment) {
+        retainComment(comment);
+        for (const ref of issueRefs) {
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.issues.comments(ref),
+          });
+        }
+      }
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.activity(issueId!),
       });
+      if (selectedCompanyId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.attention(selectedCompanyId),
+        });
+      }
       invalidateIssueCollections();
     },
   });
@@ -4699,7 +4719,59 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     isPending: updateIssueMutation.isPending,
     variables: updateIssueMutation.variables?.data,
   }), [issueId, updateIssueMutation]);
-  breadcrumbStatusChangeRef.current = (status: string) => updateIssue.mutate({ status });
+  const pendingExecutionStage = useMemo(
+    () => (issue ? getPendingExecutionStageForUser(issue, currentUserId) : null),
+    [issue, currentUserId],
+  );
+  const executionStageDecisionNoteRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingFocusDecisionOnSheetCloseRef = useRef(false);
+  const focusExecutionStageDecision = useCallback(() => {
+    pendingFocusDecisionOnSheetCloseRef.current = true;
+    setMobilePropsOpen(false);
+    setDetailTab("chat");
+    const focusNote = () => {
+      const target = executionStageDecisionNoteRef.current;
+      if (!target) return false;
+      target.scrollIntoView?.({ block: "nearest" });
+      target.focus();
+      return true;
+    };
+    const focusedNow = focusNote();
+    // Re-apply focus after the current commit/frame so closing a mobile
+    // properties Sheet or switching tabs cannot steal focus back.
+    requestAnimationFrame(() => {
+      pendingFocusDecisionOnSheetCloseRef.current = false;
+      if (!focusNote() && !focusedNow) {
+        pushToast({
+          title: "Decision note required",
+          body: "Add a decision note to record your decision for this stage.",
+          tone: "info",
+        });
+      }
+    });
+  }, [pushToast]);
+  const handleExecutionStageDecisionSubmit = useCallback(
+    async (data: Record<string, unknown>): Promise<boolean> => {
+      try {
+        await updateIssue.mutateAsync(data);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [updateIssue],
+  );
+  const handleIssueStatusChange = useCallback(
+    (status: string) => {
+      if (statusRequiresExecutionStageDecision(status, pendingExecutionStage)) {
+        focusExecutionStageDecision();
+        return;
+      }
+      updateIssue.mutate({ status });
+    },
+    [pendingExecutionStage, focusExecutionStageDecision, updateIssue],
+  );
+  breadcrumbStatusChangeRef.current = handleIssueStatusChange;
   const resolveRecoveryAction = useMutation({
     mutationFn: (data: {
       actionId?: string;
@@ -5002,9 +5074,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
   const handleIssuePropertiesUpdate = useCallback(
     (data: Record<string, unknown>) => {
+      if (!data.comment && statusRequiresExecutionStageDecision(data.status, pendingExecutionStage)) {
+        focusExecutionStageDecision();
+        return;
+      }
       updateIssue.mutate(data);
     },
-    [updateIssue.mutate],
+    [pendingExecutionStage, focusExecutionStageDecision, updateIssue.mutate],
   );
 
   const updateChildIssue = useUpdateIssueMutation({
@@ -6480,6 +6556,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         : undefined,
       onAddSubIssue: openNewSubIssue,
       onUpdate: handleIssuePropertiesUpdate,
+      onFocusExecutionDecision: focusExecutionStageDecision,
       hasActiveRun: resolvedHasActiveRun,
       externalObjects: externalObjectsState.isEnabled
         ? externalObjectsState.groups
@@ -6547,6 +6624,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     closePanel,
     openIssueGallery,
     handleIssuePropertiesUpdate,
+    focusExecutionStageDecision,
     issuePanelKey,
     openNewSubIssue,
     openPanel,
@@ -7842,7 +7920,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       {...taskStatusIconProps(issue)}
       size={proposedTaskHeader ? "md" : "lg"}
       blockerAttention={issue.blockerAttention}
-      onChange={(status) => updateIssue.mutate({ status })}
+      onChange={handleIssueStatusChange}
     />
   );
 
@@ -8479,8 +8557,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           )}
           {resolvedDetailTab === "chat" && (
             <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
-              hideQuestionReminder={issue.originKind === "onboarding_chat" && (interactionsLoading ||
-                interactions.some(interaction => interaction.status === "pending" && isOnboardingWelcomeChoice(interaction)))}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
@@ -8939,6 +9015,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   composerRef={commentComposerRef}
                   composerAccessory={
                     <>
+                      {pendingExecutionStage ? (
+                        <ExecutionStageDecisionCard
+                          issue={issue}
+                          currentUserId={currentUserId}
+                          onSubmit={handleExecutionStageDecisionSubmit}
+                          noteRef={executionStageDecisionNoteRef}
+                          className="mb-2"
+                        />
+                      ) : null}
                       {cloudTrial.llmBlocked ? (
                         <CloudTrialBlockedBanner
                           gateReason={cloudTrial.gateReason}
@@ -9227,6 +9312,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     : "bottom"
               }
               showCloseButton={!taskChatShellEnabled}
+              onCloseAutoFocus={(event) => {
+                if (pendingFocusDecisionOnSheetCloseRef.current) {
+                  pendingFocusDecisionOnSheetCloseRef.current = false;
+                  event.preventDefault();
+                  executionStageDecisionNoteRef.current?.focus();
+                }
+              }}
               className={cn(
                 taskChatShellEnabled
                   ? "mobile-task-side-panel inset-0 h-dvh max-h-dvh w-full max-w-none gap-0 border-0 p-0 pt-(--sz-safe-top) pb-(--sz-safe-bottom)"
@@ -9266,7 +9358,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         : undefined
                     }
                     onAddSubIssue={openNewSubIssue}
-                    onUpdate={(data) => updateIssue.mutate(data)}
+                    onUpdate={handleIssuePropertiesUpdate}
+                    onFocusExecutionDecision={focusExecutionStageDecision}
                     inline
                     mobile
                     hasActiveRun={resolvedHasActiveRun}
@@ -9332,7 +9425,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                             : undefined
                         }
                         onAddSubIssue={openNewSubIssue}
-                        onUpdate={(data) => updateIssue.mutate(data)}
+                        onUpdate={handleIssuePropertiesUpdate}
+                        onFocusExecutionDecision={focusExecutionStageDecision}
                         inline
                         hasActiveRun={resolvedHasActiveRun}
                         externalObjects={
