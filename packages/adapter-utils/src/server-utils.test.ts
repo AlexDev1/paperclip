@@ -3354,8 +3354,18 @@ describe("renderPaperclipWakePrompt", () => {
       expect(prompt).toContain(payload.dispositionRepair.instruction);
       expect(prompt).toContain("- source run: source-1");
       expect(prompt).toContain("- attempt: 1/5");
+      expect(prompt).toContain("- reason: issue_disposition_repair");
+      expect(prompt).toContain("- recovery cause: deliberate_wait_without_target");
+      expect(prompt).toContain("- failure summary: The source run waited without a target.");
+      expect(prompt).toContain("- original assignee: Dev");
+      expect(prompt).toContain("- recovery attempt: 1/5");
+      expect(prompt).toContain("- next action: Retry the task");
+      expect(prompt).toContain("PAP-1 Continue task");
       expect(prompt).not.toContain("your job is to RECOVER this task");
       expect(prompt).not.toContain("Fallback preference order:");
+      expect(prompt).not.toContain("Do not produce the deliverable yourself");
+      expect(prompt).not.toContain("resolve call's `resolutionNote`");
+      expect(prompt).not.toContain("send back to Dev with a retry instruction");
     }
   });
 
