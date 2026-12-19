@@ -2412,6 +2412,10 @@ function renderPaperclipWakePromptBody(
   const recoveryScoped = Boolean(
     recovery || normalized.reason === "source_scoped_recovery_action",
   );
+  const dispositionRepairWake =
+    normalized.reason === "issue_disposition_repair" &&
+    recovery?.cause === "deliberate_wait_without_target" &&
+    normalized.dispositionRepair !== null;
   // Ordinary resumed sessions receive compact assignment markdown, so an
   // objective whose source is absent from the delta remains necessary. Fresh,
   // assignment, and recovery turns can omit an explicitly server-owned issue
@@ -2535,7 +2539,7 @@ function renderPaperclipWakePromptBody(
         "Keep the final response concise and provider-facing. Do not narrate Paperclip workflow, checkout, status, or completion bookkeeping. Keep wait and review dispositions in the semantic control fields rather than appending status boilerplate to the answer. Mention task state only when the user asks about it or must act on a real blocker.",
         "",
       ]
-    : recoveryScoped
+    : recoveryScoped && !dispositionRepairWake
       ? [
           "Recovery contract: your job is to RECOVER this task, not to do the work. Do not produce the deliverable yourself.",
           `Cause-specific instruction: ${recoveryInstruction}`,
