@@ -3359,6 +3359,33 @@ describe("renderPaperclipWakePrompt", () => {
     }
   });
 
+  it("limits the disposition repair exception to its exact wake shape", () => {
+    const base = {
+      issue: { id: "issue-1", status: "in_progress" },
+      recovery: { cause: "deliberate_wait_without_target", attemptCount: 1, maxAttempts: 5,
+        nextAction: "Retry", originalAssignee: { type: "agent", id: "dev-1" } },
+      dispositionRepair: { attempt: 1, maxAttempts: 5, sourceRunId: "source-1",
+        instruction: "Record a durable disposition." },
+    };
+    const cases = [
+      { name: "strict source scoped reason", payload: { ...base, reason: "source_scoped_recovery_action" }, shouldContinue: false },
+      { name: "missing repair", payload: { ...base, reason: "issue_disposition_repair", dispositionRepair: undefined }, shouldContinue: false },
+      { name: "empty repair", payload: { ...base, reason: "issue_disposition_repair", dispositionRepair: {} }, shouldContinue: false },
+      { name: "other recovery cause", payload: { ...base, reason: "issue_disposition_repair", recovery: { ...base.recovery, cause: "execution_recovery_budget_exhausted" } }, shouldContinue: false },
+      { name: "other reason", payload: { ...base, reason: "issue_recovery_action_restored" }, shouldContinue: false },
+      { name: "typed repair without recovery", payload: { reason: "issue_disposition_repair", issue: base.issue, dispositionRepair: base.dispositionRepair }, shouldContinue: true },
+    ];
+
+    for (const { name, payload, shouldContinue } of cases) {
+      const prompt = renderPaperclipWakePrompt(payload);
+      if (shouldContinue) {
+        expect(prompt, name).not.toContain("your job is to RECOVER this task");
+      } else {
+        expect(prompt, name).toContain("your job is to RECOVER this task");
+      }
+    }
+  });
+
   it("tells the agent what it can do when a child or blocker stalls on the board", () => {
     const payload = {
       reason: "issue_blocker_stalled",
