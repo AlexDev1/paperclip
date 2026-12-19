@@ -3328,6 +3328,37 @@ describe("renderPaperclipWakePrompt", () => {
     expect(JSON.parse(stringifyPaperclipWakePayload(payload)!)).toMatchObject({ dispositionRepair: payload.dispositionRepair });
   });
 
+  it("keeps the task disposition repair wake actionable when recovery waited without a target", () => {
+    const payload = {
+      reason: "issue_disposition_repair",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Continue task", status: "in_progress" },
+      recovery: {
+        cause: "deliberate_wait_without_target",
+        failureSummary: "The source run waited without a target.",
+        originalAssignee: { type: "agent", id: "dev-1", name: "Dev" },
+        attemptCount: 1,
+        maxAttempts: 5,
+        nextAction: "Retry the task",
+      },
+      dispositionRepair: {
+        attempt: 1,
+        maxAttempts: 5,
+        sourceRunId: "source-1",
+        instruction: "Record completion or a durable waiting path through the API.",
+      },
+    };
+
+    for (const resumedSession of [false, true]) {
+      const prompt = renderPaperclipWakePrompt(payload, { resumedSession });
+      expect(prompt).toContain("Task disposition repair:");
+      expect(prompt).toContain(payload.dispositionRepair.instruction);
+      expect(prompt).toContain("- source run: source-1");
+      expect(prompt).toContain("- attempt: 1/5");
+      expect(prompt).not.toContain("your job is to RECOVER this task");
+      expect(prompt).not.toContain("Fallback preference order:");
+    }
+  });
+
   it("tells the agent what it can do when a child or blocker stalls on the board", () => {
     const payload = {
       reason: "issue_blocker_stalled",
