@@ -2415,7 +2415,7 @@ function renderPaperclipWakePromptBody(
   const dispositionRepairWake =
     normalized.reason === "issue_disposition_repair" &&
     recovery?.cause === "deliberate_wait_without_target" &&
-    normalized.dispositionRepair !== null;
+    Boolean(normalized.dispositionRepair?.instruction?.trim());
   // Ordinary resumed sessions receive compact assignment markdown, so an
   // objective whose source is absent from the delta remains necessary. Fresh,
   // assignment, and recovery turns can omit an explicitly server-owned issue
