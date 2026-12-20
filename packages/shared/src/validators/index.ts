@@ -400,6 +400,7 @@ export {
 export {
   projectDiscoverySchema,
   createProjectSchema,
+  createProjectToolSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,

@@ -2128,6 +2128,7 @@ export {
   type UpdateAgentPermissions,
   projectDiscoverySchema,
   createProjectSchema,
+  createProjectToolSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
