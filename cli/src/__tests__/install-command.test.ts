@@ -12,6 +12,7 @@ import {
   resolveNpmInstallRequest,
   resolvePublishedVersion,
   runCommandWithDiagnostics,
+  smokePayload,
 } from "../commands/install.js";
 import { uninstallCommand } from "../commands/uninstall.js";
 import { resolvePaperclipInstanceId } from "../config/home.js";
@@ -101,6 +102,19 @@ describe("managed install commands", () => {
     expect(runCommand).not.toHaveBeenCalled();
   });
 
+  it("rejects a payload whose installed project tools cannot render their schemas", async () => {
+    const cli = path.join(root, "node_modules/paperclipai/dist");
+    const server = path.join(root, "node_modules/@paperclipai/server");
+    fs.mkdirSync(cli, { recursive: true });
+    fs.mkdirSync(path.join(server, "dist/services"), { recursive: true });
+    fs.writeFileSync(path.join(cli, "index.js"), 'console.log("0.3.1")');
+    fs.writeFileSync(path.join(server, "package.json"), JSON.stringify({ type: "module", exports: "./dist/index.js" }));
+    fs.writeFileSync(path.join(server, "dist/services/project-tools.js"),
+      'export function projectToolDefinitions() { throw new Error("incompatible project schema") }');
+
+    await expect(smokePayload(root, "0.3.1", runCommandWithDiagnostics)).rejects.toThrow("incompatible project schema");
+  });
+
   it("reuses a SHA-keyed git payload without downloading or rebuilding", async () => {
     const sha = "b".repeat(40);
     const paths = resolveInstallStorePaths();
@@ -111,7 +125,7 @@ describe("managed install commands", () => {
     fs.writeFileSync(path.join(packageRoot, "dist", "index.js"), "#!/usr/bin/env node\n");
     const runCommand = vi.fn(async (_file: string, _args: string[]) => ({ stdout: "0.3.1\n", stderr: "" }));
     await expect(installGitPayload("paperclipai/paperclip", sha, runCommand, paths)).resolves.toEqual({ payloadPath, reused: true, version: "0.3.1" });
-    expect(runCommand).toHaveBeenCalledOnce();
+    expect(runCommand).toHaveBeenCalledTimes(2);
     expect(runCommand.mock.calls[0]?.[0]).toBe(process.execPath);
   });
 
@@ -235,6 +249,7 @@ describe("managed install commands", () => {
         fs.writeFileSync(entrypoint, "#!/usr/bin/env node\n");
         return { stdout: "", stderr: "" };
       }
+      if (file === process.execPath && args[0] === "--input-type=module") return { stdout: "", stderr: "" };
       if (file === process.execPath && args.at(-1) === "--version") {
         return { stdout: `${version}\n`, stderr: "" };
       }

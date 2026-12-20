@@ -179,6 +179,20 @@ export async function smokePayload(payloadPath: string, expectedVersion: string,
   if (reportedVersion !== expectedVersion) {
     throw new Error(`Installed CLI smoke check reported ${reportedVersion || "no version"}; expected ${expectedVersion}.`);
   }
+
+  // Resolve from the installed CLI, where bundled and hoisted dependencies can differ.
+  await runCommand(process.execPath, ["--input-type=module", "-e", `
+    import { existsSync } from "node:fs";
+    const service = new URL("./services/project-tools.js", import.meta.resolve("@paperclipai/server"));
+    // Older releases predate the project-tools endpoint.
+    if (existsSync(service)) {
+      const { projectToolDefinitions } = await import(service);
+      const tools = projectToolDefinitions("standard", true);
+      const schema = tools.find(tool => tool.name === "create_project")?.inputSchema;
+      if (!schema?.required?.includes("idempotencyKey")) throw new Error("Invalid create_project schema");
+      JSON.stringify(tools);
+    }
+  `], { cwd: path.dirname(entrypoint), maxBuffer: 1024 * 1024 });
 }
 
 export async function installNpmPayload(

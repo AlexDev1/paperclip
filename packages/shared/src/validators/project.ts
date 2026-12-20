@@ -135,6 +135,10 @@ export const createProjectSchema = z.object({
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
 });
 
+export const createProjectToolSchema = createProjectSchema.extend({
+  idempotencyKey: z.string().min(1).max(255),
+});
+
 export type CreateProject = z.infer<typeof createProjectSchema>;
 
 export const updateProjectSchema = objectWithoutDefaults(
