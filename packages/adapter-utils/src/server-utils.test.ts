@@ -3369,6 +3369,43 @@ describe("renderPaperclipWakePrompt", () => {
     }
   });
 
+  it.each([
+    ["source only", { sourceRunId: "s" }],
+    ["attempt only", { attempt: 1 }],
+    ["blank instruction", { attempt: 1, instruction: "   " }],
+  ])("preserves the recovery contract for a partial disposition repair (%s)", (_name, repair) => {
+    const payload = {
+      reason: "issue_disposition_repair",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Continue task", status: "in_progress" },
+      recovery: {
+        cause: "deliberate_wait_without_target",
+        failureSummary: "The source run waited without a target.",
+        originalAssignee: { type: "agent", id: "dev-1", name: "Dev" },
+        attemptCount: 1,
+        maxAttempts: 5,
+        nextAction: "Retry the task",
+      },
+      dispositionRepair: repair,
+    };
+
+    for (const resumedSession of [false, true]) {
+      const prompt = renderPaperclipWakePrompt(payload, { resumedSession });
+      expect(prompt).toContain("Recovery contract: your job is to RECOVER this task");
+      expect(prompt).toContain("Fix the underlying problem (auth, config, adapter, budget…)");
+      expect(prompt).toContain("Fallback preference order:");
+      expect(prompt).toContain("resolve call's `resolutionNote`");
+      expect(prompt).toContain("send back to Dev with a retry instruction");
+      expect(prompt).toContain("- recovery cause: deliberate_wait_without_target");
+      expect(prompt).toContain("- failure summary: The source run waited without a target.");
+      expect(prompt).toContain("- original assignee: Dev");
+      expect(prompt).toContain("- recovery attempt: 1/5");
+      expect(prompt).toContain("- next action: Retry the task");
+      expect(prompt).toContain("PAP-1 Continue task");
+      expect(prompt).toContain("Task disposition repair:");
+      expect(prompt).toContain("- instruction: null");
+    }
+  });
+
   it("limits the disposition repair exception to its exact wake shape", () => {
     const base = {
       issue: { id: "issue-1", status: "in_progress" },
