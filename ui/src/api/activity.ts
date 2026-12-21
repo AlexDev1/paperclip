@@ -20,6 +20,8 @@ export interface RunForIssue {
   errorCode?: string | null;
   /** Bounded model rejection or the fixed credential-sharing denial message. */
   error?: string | null;
+  /** Server-redacted first line of the most recent failed run, when safe. */
+  safeError?: string | null;
   /** Bounded code naming why a generic failure (such as `adapter_failed`) failed, e.g. `40001`. */
   failureCause?: string | null;
   usageJson: Record<string, unknown> | null;

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import request from "supertest";
 import { setImmediate as immediate, setTimeout as realDelay } from "node:timers/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -43,6 +44,7 @@ import { remoteTerminationReceipt } from "../services/remote-execution-terminati
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import type { LiveEvent } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
+import { boardSessionApp } from "./helpers/route-census-fixture.js";
 
 vi.setConfig({ testTimeout: 90_000 });
 describe("residual recovery production matrix", () => {
@@ -211,6 +213,28 @@ describe("residual recovery production matrix", () => {
     await start(); await issueService(db).update(f.issue.id, { status: "done" });
     await vi.waitFor(async () => expect((await getRun(run.id)).status).toBe("cancelled"), { timeout: 15_000 });
     expect((await getRun(run.id)).resultJson).toMatchObject({ cancelledByIssueStatus: "done", cancelledIssueId: f.issue.id });
+    await quiet();
+  });
+  it("consumes a damaged native question cancellation requested by its owner", async () => {
+    const f = await fixture();
+    await db.update(issues).set({ status: "in_progress", createdByUserId: f.actorId }).where(eq(issues.id, f.issue.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "running",
+      runtimeMode: "native", nativeIssueId: f.issue.id, contextSnapshot: { issueId: f.issue.id }, nativePhase: "awaiting_input" }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issue.id, runId: run.id,
+      phase: "observed", recoveryState: "awaiting_evidence", leaseExpiresAt: new Date(Date.now() + 60_000) });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issue.id,
+      kind: "ask_user_questions", status: "pending", sourceRunId: run.id, continuationPolicy: "none",
+      createdByUserId: f.actorId, idempotencyKey: `paperclip-runner-question:${run.id}:question-1`, payload: {
+        version: 1, runtimeRequestId: "question-1", questions: [{ id: "q", prompt: "Choose?", selectionMode: "single", options: [] }],
+        questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "q", prompt: "Choose?", required: true,
+          answerMode: "single_select", options: [{ id: "yes", label: "Yes" }] }] },
+      } }).returning();
+    await start();
+    const response = await request(boardSessionApp(db, () => f.actorId))
+      .post(`/api/issues/${f.issue.id}/interactions/${question.id}/cancel`).send({});
+    expect(response.status).toBe(200);
+    await vi.waitFor(async () => expect((await getRun(run.id)).status).toBe("cancelled"), { timeout: 15_000 });
+    expect((await getRun(run.id)).resultJson).toMatchObject({ cancelledInteractionId: question.id });
     await quiet();
   });
   it.each([false, true])("finishes a question cancellation whose run fails into a pending native retry before consumption (partial Stop fault: %s)", async partialStopFault => {

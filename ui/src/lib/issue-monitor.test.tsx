@@ -7,6 +7,7 @@ import {
   deriveMonitorState,
   formatMonitorAbsolute,
   formatMonitorAbsoluteFull,
+  formatMonitorAbsoluteWithOffset,
   formatMonitorEta,
   formatMonitorEtaLabel,
   formatMonitorOffset,
@@ -15,6 +16,15 @@ import {
 
 describe("monitor time formatting", () => {
   const now = new Date("2026-07-17T19:56:00.000Z");
+
+  it("shows the actual UTC offset for the event time", () => {
+    expect(formatMonitorAbsoluteWithOffset("2026-07-18T00:05:00Z", { locale: "en-US", timeZone: "Asia/Yekaterinburg" }, now))
+      .toContain("UTC+05:00");
+    expect(formatMonitorAbsoluteWithOffset("2026-01-18T00:05:00Z", { locale: "en-US", timeZone: "America/New_York" }, now))
+      .toContain("UTC-05:00");
+    expect(formatMonitorAbsoluteWithOffset("2026-07-18T00:05:00Z", { locale: "en-US", timeZone: "America/New_York" }, now))
+      .toContain("UTC-04:00");
+  });
 
   it.each([
     [45_000, "in 45s"],
@@ -88,6 +98,36 @@ describe("monitor time formatting", () => {
 });
 
 describe("deriveMonitorState", () => {
+  it("chooses the earliest scheduled event when monitor and retry both exist", () => {
+    const issue = {
+      status: "in_progress",
+      monitorNextCheckAt: "2026-07-17T20:10:00.000Z",
+      scheduledRetry: { status: "scheduled_retry" as const, scheduledRetryAt: "2026-07-17T20:05:00.000Z", scheduledRetryAttempt: 2 },
+    };
+    expect(deriveMonitorState(issue, "2026-07-17T20:00:00.000Z"))
+      .toMatchObject({ source: "scheduled-retry", nextCheckAt: issue.scheduledRetry.scheduledRetryAt, attemptCount: 2 });
+    expect(deriveMonitorState({ ...issue, monitorNextCheckAt: "2026-07-17T20:01:00.000Z" }, "2026-07-17T20:00:00.000Z"))
+      .toMatchObject({ source: "monitor", nextCheckAt: "2026-07-17T20:01:00.000Z" });
+  });
+
+  it("ignores a cleared monitor when a retry is scheduled", () => {
+    expect(deriveMonitorState({
+      status: "in_progress",
+      executionState: { monitor: { status: "cleared", nextCheckAt: "2026-07-17T20:01:00.000Z" } },
+      scheduledRetry: { status: "scheduled_retry", scheduledRetryAt: "2026-07-17T20:05:00.000Z" },
+    }, "2026-07-17T20:00:00.000Z")).toMatchObject({
+      state: "retrying", source: "scheduled-retry", nextCheckAt: "2026-07-17T20:05:00.000Z",
+    });
+  });
+
+  it("uses a scheduled retry when the monitor has no scheduled time", () => {
+    expect(deriveMonitorState({
+      status: "in_progress", executionState: { monitor: { status: "scheduled" } },
+      scheduledRetry: { status: "scheduled_retry", scheduledRetryAt: "2026-07-17T20:05:00.000Z" },
+    }, "2026-07-17T20:00:00.000Z")).toMatchObject({
+      source: "scheduled-retry", nextCheckAt: "2026-07-17T20:05:00.000Z",
+    });
+  });
   const now = new Date("2026-07-17T20:00:00.000Z");
 
   it("derives scheduled and retrying states with monitor details", () => {

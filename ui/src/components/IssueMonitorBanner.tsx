@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Clock, X } from "lucide-react";
 import type { Issue, IssueWorkProduct } from "@paperclipai/shared";
 
@@ -21,7 +21,7 @@ import {
   areAutomaticMonitorChecksPaused,
   canCheckIssueMonitorNow,
   deriveMonitorState,
-  formatMonitorAbsolute,
+  formatMonitorAbsoluteWithOffset,
   formatMonitorEta,
   useMonitorCountdown,
   type DerivedMonitorState,
@@ -87,9 +87,22 @@ export function buildMonitorSurfaceCopy(
   pendingPullRequestReviews = 0,
   issueStatus?: string,
   hasActiveRun = false,
+  isPaused = false,
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
   if (derived.source === "monitor" && hasActiveRun) return null;
+
+  if (isPaused) {
+    const hint = "Resume this task to continue checking.";
+    return {
+      bannerTitle: "Automatic checks paused",
+      stripTitle: "Automatic checks paused",
+      bannerMeta: [hint],
+      stripMeta: [hint],
+      tone: "info",
+      checkUnavailable: true,
+    };
+  }
 
   if (derived.source === "monitor" && areAutomaticMonitorChecksPaused({ status: issueStatus })) {
     const canCheckNow = canCheckIssueMonitorNow({ status: issueStatus }, derived.serviceName);
@@ -131,7 +144,7 @@ export function buildMonitorSurfaceCopy(
   }
 
   const eta = formatMonitorEta(derived.nextCheckAt, now); // "in 2h 12m" | "due now" | "overdue by 18m"
-  const absolute = formatMonitorAbsolute(derived.nextCheckAt, {}, now); // local time, e.g. "Today, 4:08 PM"
+  const absolute = formatMonitorAbsoluteWithOffset(derived.nextCheckAt, {}, now);
   const awaitingPullRequestReview = derived.source === "monitor" && derived.serviceName?.toLowerCase() === "github" && pendingPullRequestReviews > 0;
   if (awaitingPullRequestReview) {
     return {
@@ -198,16 +211,16 @@ export function buildMonitorSurfaceCopy(
   };
 }
 
-function useMonitorSurfaceCopy(issue: Issue, pendingPullRequestReviews: number, hasActiveRun: boolean): MonitorSurfaceCopy | null {
+function useMonitorSurfaceCopy(issue: Issue, pendingPullRequestReviews: number, hasActiveRun: boolean, isPaused: boolean): MonitorSurfaceCopy | null {
   // `nextCheckAt` is stable for a given issue; derive once to seed the ticking
   // countdown cadence, then re-derive against the live clock so the surfaces
   // roll scheduled → due → overdue on their own.
   const nextCheckAt = useMemo(() => {
     const derived = deriveMonitorState(issue);
-    return derived.source === "monitor" && areAutomaticMonitorChecksPaused(issue) ? null : derived.nextCheckAt;
-  }, [issue]);
+    return isPaused || (derived.source === "monitor" && areAutomaticMonitorChecksPaused(issue)) ? null : derived.nextCheckAt;
+  }, [issue, isPaused]);
   const now = useMonitorCountdown(nextCheckAt);
-  return useMemo(() => buildMonitorSurfaceCopy(deriveMonitorState(issue, now), now, issue.scheduledRetry?.scheduledRetryReason, pendingPullRequestReviews, issue.status, hasActiveRun), [issue, now, pendingPullRequestReviews, hasActiveRun]);
+  return useMemo(() => buildMonitorSurfaceCopy(deriveMonitorState(issue, now), now, issue.scheduledRetry?.scheduledRetryReason, pendingPullRequestReviews, issue.status, hasActiveRun, isPaused), [issue, now, pendingPullRequestReviews, hasActiveRun, isPaused]);
 }
 
 function CheckNowButton({
@@ -274,11 +287,13 @@ function CancelMonitorButton({ onCancel }: { onCancel: () => Promise<unknown> })
 export interface IssueMonitorSurfaceProps {
   issue: Issue;
   hasActiveRun?: boolean;
+  isPaused?: boolean;
   onCheckNow?: ((source: "monitor" | "scheduled-retry") => void) | null;
   checkingNow?: boolean;
   workProducts?: IssueWorkProduct[] | null;
   checkError?: string | null;
   onCancelMonitor?: (() => Promise<unknown>) | null;
+  onDue?: (() => void) | null;
 }
 
 /**
@@ -289,14 +304,37 @@ export interface IssueMonitorSurfaceProps {
 export function IssueMonitorBanner({
   issue,
   hasActiveRun = false,
+  isPaused = false,
   onCheckNow = null,
   checkingNow = false,
   workProducts,
   checkError,
   onCancelMonitor,
+  onDue,
 }: IssueMonitorSurfaceProps) {
   const reviews = getIssuePullRequests(workProducts).filter(pullRequestNeedsReview);
-  const copy = useMonitorSurfaceCopy(issue, reviews.length, hasActiveRun);
+  const copy = useMonitorSurfaceCopy(issue, reviews.length, hasActiveRun, isPaused);
+  const due = deriveMonitorState(issue);
+  const dueAt = due.nextCheckAt == null ? null : new Date(due.nextCheckAt).getTime();
+  const dueKey = !isPaused && dueAt != null && Number.isFinite(dueAt) && due.state !== "cleared" && due.state !== "none"
+    && !(due.source === "monitor" && areAutomaticMonitorChecksPaused(issue))
+    ? `${issue.id}:${due.source}:${dueAt}` : null;
+  const refreshed = useRef(new Set<string>());
+  useEffect(() => {
+    if (!onDue || dueKey === null || dueAt === null || refreshed.current.has(dueKey)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const remaining = dueAt - Date.now();
+      if (remaining <= 0) {
+        if (!refreshed.current.has(dueKey)) {
+          refreshed.current.add(dueKey);
+          onDue();
+        }
+      } else timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+    };
+    schedule();
+    return () => { if (timer !== undefined) clearTimeout(timer); };
+  }, [dueAt, dueKey, onDue]);
   if (!copy) return null;
 
   // A busy workspace is a transient system wait the user cannot act on. It stays
@@ -305,6 +343,14 @@ export function IssueMonitorBanner({
 
   const source = deriveMonitorState(issue).source === "scheduled-retry" ? "scheduled-retry" : "monitor";
   const canCancel = onCancelMonitor && source === "monitor";
+  const monitorAt = issue.executionState?.monitor?.status === "cleared" ? null
+    : issue.executionState?.monitor?.nextCheckAt ?? issue.monitorNextCheckAt ?? issue.executionPolicy?.monitor?.nextCheckAt ?? null;
+  const retryAt = issue.scheduledRetry?.status === "scheduled_retry" ? issue.scheduledRetry.scheduledRetryAt : null;
+  const otherEvent = monitorAt && retryAt
+    ? source === "monitor"
+      ? { label: "Retry", at: retryAt }
+      : { label: "Monitor check", at: monitorAt }
+    : null;
 
   return (
     <InlineBanner
@@ -318,6 +364,12 @@ export function IssueMonitorBanner({
       <div className="flex flex-col gap-2">
         {copy.pullRequestReview ? <IssuePullRequestLinks products={reviews} /> : null}
         <span>{copy.bannerMeta.join("  ·  ")}</span>
+        {otherEvent ? (
+          <details>
+            <summary className="cursor-pointer">Other scheduled event</summary>
+            <span>{otherEvent.label}: {formatMonitorAbsoluteWithOffset(otherEvent.at)}{isPaused || (otherEvent.label === "Monitor check" && areAutomaticMonitorChecksPaused(issue)) ? " · automatic checks paused" : ""}</span>
+          </details>
+        ) : null}
         {checkError ? <p role="alert">{checkError}</p> : null}
       </div>
     </InlineBanner>
@@ -331,6 +383,7 @@ export function IssueMonitorBanner({
 export function IssueMonitorComposerStrip({
   issue,
   hasActiveRun = false,
+  isPaused = false,
   onCheckNow = null,
   checkingNow = false,
   workProducts,
@@ -338,7 +391,7 @@ export function IssueMonitorComposerStrip({
   className,
 }: IssueMonitorSurfaceProps & { className?: string }) {
   const reviews = getIssuePullRequests(workProducts).filter(pullRequestNeedsReview);
-  const copy = useMonitorSurfaceCopy(issue, reviews.length, hasActiveRun);
+  const copy = useMonitorSurfaceCopy(issue, reviews.length, hasActiveRun, isPaused);
   if (!copy) return null;
   const source = deriveMonitorState(issue).source === "scheduled-retry" ? "scheduled-retry" : "monitor";
 

@@ -210,6 +210,103 @@ describeEmbeddedPostgres("issue wake diagnostics route", () => {
     await tempDb?.cleanup();
   });
 
+  it("returns formal blocker paths and marks cycles incomplete", async () => {
+    const company = await seedCompany(db);
+    const root = await seedIssue(db, { companyId: company.id, title: "Target", status: "blocked" });
+    const first = await seedIssue(db, { companyId: company.id, title: "First", status: "blocked" });
+    const leaf = await seedIssue(db, { companyId: company.id, title: "Leaf" });
+    const closed = await seedIssue(db, { companyId: company.id, title: "Closed", status: "cancelled" });
+    await blockIssue(db, company.id, first.id, root.id);
+    await blockIssue(db, company.id, leaf.id, first.id);
+    await blockIssue(db, company.id, closed.id, root.id);
+    const app = createApp(db, boardActor(company));
+    const response = await request(app).get(`/api/issues/${root.id}/diagnostics/blocker-paths`);
+    expect(response.status).toBe(200);
+    expect(response.body.paths.map((path: any) => ({ ids: path.nodes.map((node: any) => node.id), complete: path.complete })))
+      .toEqual([{ ids: [root.id, first.id, leaf.id], complete: true }]);
+    const [core, detail, bootstrap] = await Promise.all([
+      request(app).get(`/api/issues/${root.id}?view=core`),
+      request(app).get(`/api/issues/${root.id}`),
+      request(app).get(`/api/issues/${root.id}/chat-bootstrap`),
+    ]);
+    for (const response of [core, detail, bootstrap]) expect(response.status).toBe(200);
+    for (const issue of [core.body, detail.body, bootstrap.body.issue]) {
+      expect(issue.visibleBlockerSummary).toMatchObject({ complete: true, roots: [{ direct: { id: first.id }, root: { id: leaf.id } }] });
+      expect(JSON.stringify(issue.visibleBlockerSummary)).not.toContain(root.id);
+    }
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, root.id));
+    const inProgress = await request(app).get(`/api/issues/${root.id}?view=core`);
+    expect(inProgress.body.visibleBlockerSummary.roots[0].root.id).toBe(leaf.id);
+    await blockIssue(db, company.id, first.id, leaf.id);
+    const cyclic = await request(app).get(`/api/issues/${root.id}/diagnostics/blocker-paths`);
+    expect(cyclic.status).toBe(200);
+    expect(cyclic.body.paths[0].complete).toBe(false);
+    const cyclicCore = await request(app).get(`/api/issues/${root.id}?view=core`);
+    expect(cyclicCore.body.visibleBlockerSummary).toEqual({ roots: [], complete: false });
+  });
+
+  it("deduplicates a shared root and stops at the depth limit", async () => {
+    const company = await seedCompany(db);
+    const target = await seedIssue(db, { companyId: company.id, title: "Target", status: "blocked" });
+    const left = await seedIssue(db, { companyId: company.id, title: "Left", status: "blocked" });
+    const right = await seedIssue(db, { companyId: company.id, title: "Right", status: "blocked" });
+    const shared = await seedIssue(db, { companyId: company.id, title: "Shared" });
+    await blockIssue(db, company.id, left.id, target.id);
+    await blockIssue(db, company.id, right.id, target.id);
+    await blockIssue(db, company.id, shared.id, left.id);
+    await blockIssue(db, company.id, shared.id, right.id);
+    const app = createApp(db, boardActor(company));
+    const joined = await request(app).get(`/api/issues/${target.id}/diagnostics/blocker-paths`);
+    expect(joined.status).toBe(200);
+    expect(joined.body.paths).toHaveLength(1);
+    expect(joined.body.paths[0].nodes.at(-1).id).toBe(shared.id);
+    expect(joined.body.paths[0].complete).toBe(true);
+
+    let previous = shared;
+    for (let index = 0; index < 9; index++) {
+      const next = await seedIssue(db, { companyId: company.id, title: `Deep ${index}` });
+      await blockIssue(db, company.id, next.id, previous.id);
+      previous = next;
+    }
+    const deep = await request(app).get(`/api/issues/${target.id}/diagnostics/blocker-paths`);
+    expect(deep.status).toBe(200);
+    expect(deep.body.paths.length).toBeGreaterThan(0);
+    expect(deep.body.paths.every((path: { complete: boolean }) => !path.complete)).toBe(true);
+    expect(JSON.stringify(deep.body)).not.toContain(previous.id);
+  });
+
+  it("projects a bounded current wake snapshot consistently for card and bootstrap", async () => {
+    const company = await seedCompany(db);
+    const otherCompany = await seedCompany(db);
+    const agent = await seedAgent(db, company.id);
+    const otherAgent = await seedAgent(db, otherCompany.id);
+    const issue = await seedIssue(db, { companyId: company.id, title: "Wake snapshot", assigneeAgentId: agent.id });
+    const app = createApp(db, boardActor(company));
+    await db.insert(agentWakeupRequests).values([
+      { companyId: company.id, agentId: agent.id, source: "automation", status: "completed", payload: { issueId: issue.id } },
+      { companyId: otherCompany.id, agentId: otherAgent.id, source: "automation", status: "queued", payload: { issueId: issue.id } },
+    ]);
+    const empty = await request(app).get(`/api/issues/${issue.id}?view=core`);
+    expect(empty.status).toBe(200);
+    expect(empty.body.wakeRequestSnapshot).toMatchObject({ pending: false, observedAt: expect.any(String) });
+    const [pending] = await db.insert(agentWakeupRequests).values({
+      companyId: company.id, agentId: agent.id, source: "automation", status: "claimed",
+      payload: { _paperclipWakeContext: { taskId: issue.id }, privateMarker: "MUST_NOT_LEAK" },
+    }).returning();
+    const [core, detail, bootstrap] = await Promise.all([
+      request(app).get(`/api/issues/${issue.id}?view=core`),
+      request(app).get(`/api/issues/${issue.id}`),
+      request(app).get(`/api/issues/${issue.id}/chat-bootstrap`),
+    ]);
+    for (const response of [core, detail, bootstrap]) expect(response.status).toBe(200);
+    for (const row of [core.body, detail.body, bootstrap.body.issue]) {
+      expect(row.wakeRequestSnapshot).toMatchObject({ pending: true, observedAt: expect.any(String) });
+      expect(JSON.stringify(row.wakeRequestSnapshot)).not.toContain("MUST_NOT_LEAK");
+    }
+    await db.update(agentWakeupRequests).set({ status: "failed" }).where(eq(agentWakeupRequests.id, pending!.id));
+    expect((await request(app).get(`/api/issues/${issue.id}?view=core`)).body.wakeRequestSnapshot.pending).toBe(false);
+  });
+
   it("returns recent wake rows newest-first with a deterministic diagnosis", async () => {
     const company = await seedCompany(db);
     const agent = await seedAgent(db, company.id);
@@ -363,6 +460,25 @@ describeEmbeddedPostgres("issue wake diagnostics route", () => {
     await blockIssue(db, company.id, visibleBlocker.id, root.id);
     await blockIssue(db, company.id, hiddenBlocker.id, root.id);
     const run = await attachLowTrustRun(db, { company, agent, allowedProject, root, visibleBlocker });
+
+    // A hidden open intermediate must not reveal its identity or a descendant.
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, hiddenBlocker.id));
+    const behindHidden = await seedIssue(db, { companyId: company.id, projectId: allowedProject.id, title: "Behind hidden" });
+    await blockIssue(db, company.id, behindHidden.id, hiddenBlocker.id);
+    const pathResponse = await request(createApp(db, agentActor(company, agent, run.id)))
+      .get(`/api/issues/${root.id}/diagnostics/blocker-paths`);
+    expect(pathResponse.status).toBe(200);
+    expect(JSON.stringify(pathResponse.body)).not.toContain(hiddenBlocker.id);
+    expect(JSON.stringify(pathResponse.body)).not.toContain(hiddenMarker);
+    expect(JSON.stringify(pathResponse.body)).not.toContain(behindHidden.id);
+    expect(pathResponse.body.paths.some((path: { complete: boolean }) => !path.complete)).toBe(true);
+    const scopedCore = await request(createApp(db, agentActor(company, agent, run.id)))
+      .get(`/api/issues/${root.id}?view=core`);
+    expect(scopedCore.status).toBe(200);
+    expect(scopedCore.body.visibleBlockerSummary.complete).toBe(false);
+    expect(JSON.stringify(scopedCore.body.visibleBlockerSummary)).not.toContain(hiddenBlocker.id);
+    expect(JSON.stringify(scopedCore.body.visibleBlockerSummary)).not.toContain(behindHidden.id);
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, hiddenBlocker.id));
 
     const res = await request(createApp(db, agentActor(company, agent, run.id)))
       .get(`/api/issues/${root.id}/diagnostics/wakes`);

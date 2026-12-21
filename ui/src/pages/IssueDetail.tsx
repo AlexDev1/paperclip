@@ -1,4 +1,8 @@
 import { TaskCommunicationPanel } from "../components/communication/TaskCommunicationPanel";
+import { canShowFailureSummary, IssueRunSummary } from "../components/IssueRunSummary";
+import { IssueBlockerPaths } from "../components/IssueBlockerPaths";
+import { commentWaitWhenNoBlockers } from "../lib/issue-comment-wait";
+import { latestVisibleResourceHold, resourceHoldAge } from "../lib/issue-resource-hold";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -381,7 +385,7 @@ import {
   buildIssueSiblingNavigation,
   shouldRenderRichSubIssuesSection,
 } from "../lib/issue-detail-subissues";
-import { filterIssueDescendants } from "../lib/issue-tree";
+import { filterIssueDescendants, summarizeIssueDescendants } from "../lib/issue-tree";
 import { buildSubIssueDefaultsForViewer } from "../lib/subIssueDefaults";
 import {
   SUCCESSFUL_RUN_HANDOFF_ESCALATED_ACTION,
@@ -554,17 +558,20 @@ export function shouldScrollIssueDetailToTopOnNavigation(input: {
   return input.previousIssueId !== input.nextIssueId;
 }
 
-type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null };
-const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null };
+type SummaryRun = Pick<LiveRunForIssue | ActiveRunForIssue, "id" | "agentId" | "agentName" | "status" | "startedAt" | "execution">;
+type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null; runs: SummaryRun[] };
+const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null, runs: [] };
 
 function summarizeLiveRuns(
-  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution">>,
+  runs: ReadonlyArray<SummaryRun>,
 ): LiveRunSummary {
   if (!runs.length) return EMPTY_LIVE_RUN_SUMMARY;
+  runs = [...new Map(runs.map(run => [run.id, run])).values()];
   return {
     count: runs.length,
     waitingOnly: runs.every(run => isWaitingToStart(run)),
     agentQueue: runs.map(run => agentQueueWaitOf(run.execution)).find(Boolean) ?? null,
+    runs: [...runs],
   };
 }
 
@@ -3597,6 +3604,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     () => mergeWindowComments(linkedComment.data ? [linkedComment.data] : [], windowComments),
     [linkedComment.data, windowComments],
   );
+  const commentWait = useMemo(() => {
+    if (!issue?.blockedBy || issue.blockedBy.some(blocker => blocker.status !== "done" && blocker.status !== "cancelled")) return null;
+    const latestId = recentComments.data?.latestCommentId;
+    const latest = latestId ? comments.find(comment => comment.id === latestId && !comment.deletedAt) : undefined;
+    const identifier = latest ? commentWaitWhenNoBlockers(latest.body, issue.visibleBlockerSummary) : null;
+    return latest && identifier ? { id: latest.id, identifier } : null;
+  }, [comments, issue?.blockedBy, issue?.visibleBlockerSummary, recentComments.data?.latestCommentId]);
+  const resourceHold = useMemo(() => latestVisibleResourceHold(comments), [comments]);
 
   const contentNavigationStartedAt = useRef(Infinity);
   useLayoutEffect(() => {
@@ -3698,7 +3713,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     recordIssueDetailReadiness({ issue: !!loadedIssue, comments: !commentsLoading, interactions: !interactionsLoading, attachments: !attachmentsLoading, "work-products": !workProductsLoading });
   }, [issueId, loadedIssue, commentsLoading, interactionsLoading, attachmentsLoading, workProductsLoading]);
 
-  const { data: liveRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery<LiveRunForIssue[], Error, LiveRunSummary>(
+  const { data: liveRunSummary = EMPTY_LIVE_RUN_SUMMARY, isSuccess: liveRunsKnown, isError: liveRunsFailed } = useQuery<LiveRunForIssue[], Error, LiveRunSummary>(
     {
       queryKey: queryKeys.issues.liveRuns(issueId!),
       // Shares the chat's read: whichever observer mounts first must not send
@@ -3714,7 +3729,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const liveRunCount = liveRunSummary.count;
-  const { data: activeRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery<
+  const { data: activeRunSummary = EMPTY_LIVE_RUN_SUMMARY, isSuccess: activeRunKnown, isError: activeRunFailed } = useQuery<
     ActiveRunForIssue | null,
     Error,
     LiveRunSummary
@@ -3774,6 +3789,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ),
   });
   const rawChildIssues: Issue[] = rawChildIssuesData ?? EMPTY_ISSUES;
+  const { data: diagnosticRuns } = useQuery({
+    queryKey: recentIssueRunWindowQueryKey(issueId ?? "pending"),
+    queryFn: () => fetchRecentIssueRunWindow(queryClient, issueId!, { conversationMode: !!issue?.conversationAgentId }),
+    enabled: !!issueId,
+  });
+  const latestDiagnosticRun = useMemo(() => [...(diagnosticRuns?.runs ?? [])].sort((a, b) =>
+    Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.runId.localeCompare(a.runId),
+  )[0], [diagnosticRuns]);
   const createdTasksQuery = useQuery({
     queryKey: queryKeys.issues.listCreatedFromIssue(
       resolvedCompanyId ?? "pending",
@@ -4092,6 +4115,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
     );
   }, [issue?.id, rawChildIssues]);
+  const descendantSummary = useMemo(() => issue?.id ? summarizeIssueDescendants(issue.id, rawChildIssues) : null, [issue?.id, rawChildIssues]);
   const threadCreatedTasks = useMemo(() => [
     ...childIssues.filter((task) => task.parentId === issue?.id),
     ...(createdTasksQuery.data ?? EMPTY_ISSUES),
@@ -4180,6 +4204,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const hasPendingInteraction = interactions.some(interaction =>
     interaction.status === "pending" && !isDeferredConversationInteraction(interaction)
     && !isOutdatedPlanConfirmation(interaction, deferredPanelPlanDoc));
+  const pendingQuestionFormCount = interactions.filter(interaction =>
+    interaction.kind === "ask_user_questions" && interaction.status === "pending").length;
+  const hasQuestionRecovery = interactions.some(interaction =>
+    interaction.kind === "ask_user_questions" && !!interaction.recovery);
   const [panelBeforePlanOverrideIssueId, setPanelBeforePlanOverrideIssueId] =
     useState<string | null>(null);
   const panelBeforePlanOverride =
@@ -8407,9 +8435,50 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ? subTasksTree
         : null}
 
+      {issue.status !== "done" && issue.status !== "cancelled" ? (
+        <IssueRunSummary runs={liveRunCount > 0 ? liveRunSummary.runs : resolvedHasActiveRun ? activeRunSummary.runs : []} wakePending={issue.wakeRequestSnapshot?.pending === true && !!issue.assigneeAgentId && !!agentMap.get(issue.assigneeAgentId) && agentMap.get(issue.assigneeAgentId)?.status !== "paused" && !activePauseHold && issue.status !== "blocked" && !issue.executionBlocker && !hasPendingInteraction && !hasVisibleMonitorSurface(issue) && !issue.visibleBlockerSummary?.roots.length && issue.visibleBlockerSummary?.complete === true && liveRunsKnown && !liveRunsFailed && (!(issue.executionRunId || issue.status === "in_progress") || (activeRunKnown && !activeRunFailed)) && issue.scheduledRetry?.status !== "scheduled_retry"} />
+      ) : null}
+      {interactions.some(item => item.kind === "ask_user_questions" && item.status === "pending" && item.recovery) ? (
+        <p className="my-2 text-sm text-muted-foreground">A question needs recovery. Open the question in the conversation for details.</p>
+      ) : null}
+      {hasQuestionRecovery && pendingQuestionFormCount > 0 && !interactionsLoading && !interactionsError ? (
+        <p className="my-2 text-sm text-muted-foreground">{pendingQuestionFormCount} question {pendingQuestionFormCount === 1 ? "form" : "forms"} awaiting response</p>
+      ) : null}
+      {issue.status === "blocked" || (issue.visibleBlockerSummary && (!issue.visibleBlockerSummary.complete || issue.visibleBlockerSummary.roots.length > 0)) ? <IssueBlockerPaths key={`blockers-${issue.id}`} issueId={issue.id} issueRef={issueId} summary={issue.visibleBlockerSummary} secondary={hasLiveRuns} attentionId={issue.blockerAttention?.terminalBlockerIssueId} liveIssueIds={liveIssueIds} agentNames={new Map([...agentMap].map(([id, agent]) => [id, agent.name]))} /> : null}
+      {issue.status !== "done" && issue.status !== "cancelled" && issue.status !== "blocked" && canShowFailureSummary(!!activePauseHold, issue.visibleBlockerSummary) && !issue.executionBlocker && !hasPendingInteraction && !hasVisibleMonitorSurface(issue) && liveRunsKnown && !liveRunsFailed && (!(issue.executionRunId || issue.status === "in_progress") || (activeRunKnown && !activeRunFailed)) && !hasLiveRuns && issue.wakeRequestSnapshot?.pending === false && issue.scheduledRetry?.status !== "scheduled_retry" && latestDiagnosticRun?.status === "failed" ? (
+        <p className="my-2 text-sm text-muted-foreground">
+          {agentMap.get(latestDiagnosticRun.agentId)?.name ?? "Agent"} · run failed · <time dateTime={latestDiagnosticRun.finishedAt ?? latestDiagnosticRun.createdAt}>{new Date(latestDiagnosticRun.finishedAt ?? latestDiagnosticRun.createdAt).toLocaleString()}</time>
+          {latestDiagnosticRun.errorCode ? ` · ${latestDiagnosticRun.errorCode}` : ""}
+          {latestDiagnosticRun.safeError ? ` · ${latestDiagnosticRun.safeError}` : ""} · <Link className="underline underline-offset-2" to={`/agents/${latestDiagnosticRun.agentId}/runs/${latestDiagnosticRun.runId}`}>Open run</Link>
+        </p>
+      ) : null}
+
+      {commentWait && issue.status !== "done" && issue.status !== "cancelled" ? (
+        <p className="my-2 text-sm text-muted-foreground">According to a comment, waiting for {commentWait.identifier} · <a className="underline underline-offset-2" href={`#comment-${commentWait.id}`}>View comment</a></p>
+      ) : null}
+      {resourceHold && issue.status !== "done" && issue.status !== "cancelled" ? (
+        <p className="my-2 text-sm text-muted-foreground">Last visible resource HOLD {resourceHold.source === "measurement" ? "measurement" : "message published"} <time dateTime={new Date(resourceHold.at).toISOString()} title={new Date(resourceHold.at).toLocaleString()}>{resourceHoldAge(resourceHold.at)}</time> · <a className="underline underline-offset-2" href={`#comment-${resourceHold.commentId}`}>View comment</a></p>
+      ) : null}
+
+      {!childIssuesLoading && !childIssuesError && rawChildIssuesData && descendantSummary ? (
+        <details className="my-2 text-sm text-muted-foreground">
+          <summary className="cursor-pointer">{descendantSummary.total} loaded visible subtasks (partial count) · {descendantSummary.open} open · {descendantSummary.done} done · {descendantSummary.cancelled} cancelled</summary>
+          <p className="mt-1">{descendantSummary.direct} direct children · {descendantSummary.blocked} blocked · {descendantSummary.backlog} backlog</p>
+          <p>Only loaded, connected visible subtasks are counted.</p>
+        </details>
+      ) : null}
+
       <IssueMonitorBanner
         key={issue.id}
         hasActiveRun={hasLiveRuns}
+        isPaused={!!activePauseHold}
+        onDue={() => {
+          for (const ref of issueCacheRefs) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) });
+          }
+        }}
         onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
         issue={issue}
         workProducts={workProducts}
@@ -9037,6 +9106,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         <IssueMonitorComposerStrip
                           issue={issue}
                           hasActiveRun={hasLiveRuns}
+                          isPaused={!!activePauseHold}
                           workProducts={workProducts}
                           checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
                           onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}

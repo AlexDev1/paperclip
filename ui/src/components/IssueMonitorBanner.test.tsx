@@ -90,6 +90,29 @@ function pendingPullRequestWorkProduct(): IssueWorkProduct {
   } as unknown as IssueWorkProduct;
 }
 
+it("refreshes once when a scheduled event is due, even if the same timestamp returns", () => {
+  const onDue = vi.fn();
+  const issue = monitoredIssue();
+  const host = render(<IssueMonitorBanner issue={issue} onDue={onDue} />);
+  expect(onDue).not.toHaveBeenCalled();
+  flushSync(() => vi.advanceTimersByTime(3 * 60_000));
+  expect(onDue).toHaveBeenCalledTimes(1);
+  rerender(host, <IssueMonitorBanner issue={{ ...issue }} onDue={onDue} />);
+  flushSync(() => vi.advanceTimersByTime(60_000));
+  expect(onDue).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the later scheduled monitor available in details", () => {
+  const issue = monitoredIssue();
+  issue.executionState!.monitor!.nextCheckAt = new Date(Date.now() + 10 * 60_000).toISOString();
+  issue.scheduledRetry = {
+    status: "scheduled_retry", scheduledRetryAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+  } as Issue["scheduledRetry"];
+  const container = render(<IssueMonitorBanner issue={issue} onCheckNow={() => {}} />);
+  expect(container.querySelector("summary")?.textContent).toContain("Other scheduled event");
+  expect(container.querySelector("details")?.textContent).toContain("Monitor check");
+});
+
 it("tells a user that a reply rechecks usage and keeps Check now vertically centered alongside the hint", () => {
   const container = render(
     <IssueMonitorComposerStrip issue={waitingIssue("ai_connection_pool_wait")} onCheckNow={() => {}} />,
@@ -243,4 +266,32 @@ it.each(["workspace_busy", "ai_connection_pool_wait"])("keeps the %s retry wait 
   const container = render(<IssueMonitorComposerStrip issue={issue} hasActiveRun />);
   expect(container.querySelector('[role="note"]')).not.toBeNull();
   expect(container.textContent).toContain(reason === "workspace_busy" ? "Waiting for workspace" : "Pool exhausted");
+});
+
+it.each(["monitor", "retry"])("does not promise an automatic %s event during a tree pause", (source) => {
+  const issue = source === "monitor" ? monitoredIssue() : waitingIssue("workspace_busy");
+  const onDue = vi.fn();
+  const container = render(<IssueMonitorBanner issue={issue} isPaused onCheckNow={() => {}} onDue={onDue} />);
+  expect(container.textContent).toContain("Automatic checks paused");
+  expect(container.textContent).toContain("Resume this task");
+  expect(container.textContent).not.toContain("starts automatically");
+  expect(container.querySelector("button")).toBeNull();
+  expect(onDue).not.toHaveBeenCalled();
+});
+
+it.each(["monitor", "retry"])("suspends the %s refresh while paused and refreshes after resume", (source) => {
+  const issue = source === "monitor" ? monitoredIssue() : waitingIssue("workspace_busy");
+  if (source === "retry") issue.scheduledRetry!.scheduledRetryAt = new Date(Date.now() + 3 * 60_000).toISOString();
+  const onDue = vi.fn();
+  const surfaces = (isPaused: boolean) => <>
+    <IssueMonitorBanner issue={issue} isPaused={isPaused} onDue={onDue} />
+    <IssueMonitorComposerStrip issue={issue} isPaused={isPaused} />
+  </>;
+  const container = render(surfaces(false));
+  rerender(container, surfaces(true));
+  expect(container.textContent).toContain("Automatic checks paused");
+  flushSync(() => vi.advanceTimersByTime(4 * 60_000));
+  expect(onDue).not.toHaveBeenCalled();
+  rerender(container, surfaces(false));
+  expect(onDue).toHaveBeenCalledTimes(1);
 });

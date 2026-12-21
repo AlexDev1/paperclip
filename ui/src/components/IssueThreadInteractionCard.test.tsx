@@ -172,6 +172,28 @@ afterEach(() => {
 });
 
 describe("IssueThreadInteractionCard", () => {
+  it("shows a damaged question without inventing answers and asks before cancelling", async () => {
+    const interaction = { ...pendingAskUserQuestionsInteraction, payload: { version: 1 as const, questions: [] },
+      recovery: { reason: "missing_choice_options" as const, linkedRunPossible: true, canCancel: true } };
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const host = renderInteraction(<TaskChatCompactInteractionCard interaction={interaction} onCancelInteraction={cancel} />);
+    expect(host.textContent).toContain("Question needs recovery");
+    expect(host.textContent).toContain("no answer options");
+    expect(host.querySelector('[role="radio"]')).toBeNull();
+    const button = [...host.querySelectorAll("button")].find(item => item.textContent === "Cancel question")!;
+    await act(() => button.click());
+    expect(document.body.textContent).toContain("may also stop the associated run");
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("explains when the server does not allow cancellation of a damaged question", () => {
+    const interaction = { ...pendingAskUserQuestionsInteraction, payload: { version: 1 as const, questions: [] },
+      recovery: { reason: "missing_choice_options" as const, linkedRunPossible: false, canCancel: false, cancelDeniedReason: "An owner must cancel this question." } };
+    const host = renderInteraction(<TaskChatCompactInteractionCard interaction={interaction} onCancelInteraction={vi.fn()} />);
+    expect(host.textContent).toContain("An owner must cancel this question.");
+    expect([...host.querySelectorAll("button")].some(item => item.textContent === "Cancel question")).toBe(false);
+  });
+
   const canonicalDraftInteraction = {
     ...pendingAskUserQuestionsInteraction,
     payload: {

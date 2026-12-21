@@ -81,6 +81,22 @@ describeEmbeddedPostgres("activity service", () => {
     await tempDb?.cleanup();
   });
 
+  it("returns only a sanitized first failure line and suppresses addresses and SQL", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Failure", issuePrefix: `F${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", role: "engineer", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Failure", status: "todo", priority: "medium" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, status: "failed", error: "\nrunnerd: plaintext WebSocket destinations must all resolve to loopback\nprivate second line" });
+    const read = async () => (await activityService(db).runsForIssue(companyId, issueId, null, 2, undefined, { skipLivenessBackfill: true }))[0];
+    expect((await read())?.safeError).toBe("runnerd: plaintext WebSocket destinations must all resolve to loopback");
+    await db.update(heartbeatRuns).set({ error: "refused http://10.1.2.3:8080" }).where(eq(heartbeatRuns.id, runId));
+    expect((await read())?.safeError).toBeNull();
+    await db.update(heartbeatRuns).set({ error: "Failed query: select secret from private where id = $1" }).where(eq(heartbeatRuns.id, runId));
+    expect(JSON.stringify(await read())).not.toContain("select secret");
+    await db.update(heartbeatRuns).set({ error: "Authentication failed token=supersecret-value" }).where(eq(heartbeatRuns.id, runId));
+    expect(JSON.stringify(await read())).not.toContain("supersecret-value");
+  });
+
   it.each(["standard", "planning", "ask"] as const)("LCA-05 persists explicit %s mode across wording edits and uses it in ledger backfill", async (workMode) => {
     const companyId = randomUUID();
     const agentId = randomUUID();

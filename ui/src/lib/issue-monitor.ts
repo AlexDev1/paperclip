@@ -183,6 +183,24 @@ export function formatMonitorAbsoluteFull(
   return `${datePart}, ${timePart}`;
 }
 
+/** Format the event's actual offset, including daylight-saving transitions. */
+export function formatMonitorAbsoluteWithOffset(
+  nextCheckAt: MonitorDate,
+  options: MonitorDateTimeFormatOptions = {},
+  now: MonitorDate = new Date(),
+): string {
+  const target = new Date(toTimestamp(nextCheckAt));
+  const offset = new Intl.DateTimeFormat("en-US", {
+    timeZone: options.timeZone,
+    timeZoneName: "shortOffset",
+  }).formatToParts(target).find((part) => part.type === "timeZoneName")?.value;
+  const match = offset?.match(/^GMT(?:([+-])(\d{1,2})(?::(\d{2}))?)?$/);
+  const label = match
+    ? `UTC${match[1] ?? "+"}${(match[2] ?? "0").padStart(2, "0")}:${match[3] ?? "00"}`
+    : offset ?? "";
+  return `${formatMonitorAbsolute(target, options, now)}${label ? ` ${label}` : ""}`;
+}
+
 export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = new Date()): DerivedMonitorState {
   if (issue.status === "done" || issue.status === "cancelled") {
     return { state: "none", source: "none", nextCheckAt: null, attemptCount: 0, serviceName: null };
@@ -194,22 +212,24 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
   // Promotion preserves scheduledRetryAt as history. Once queued or running,
   // the retry is no longer waiting for that timestamp and cannot be overdue.
   const retryIsScheduled = scheduledRetry?.status === "scheduled_retry";
-  const nextCheckAt =
+  const monitorNextCheckAt =
     runtimeMonitor?.nextCheckAt ??
     issue.monitorNextCheckAt ??
     policyMonitor?.nextCheckAt ??
-    (retryIsScheduled ? scheduledRetry?.scheduledRetryAt : null) ??
     null;
   const hasMonitor = runtimeMonitor !== null || policyMonitor !== null || issue.monitorNextCheckAt != null;
-  const source = hasMonitor ? "monitor" : retryIsScheduled ? "scheduled-retry" : "none";
+  const retryAt = retryIsScheduled ? scheduledRetry?.scheduledRetryAt ?? null : null;
+  const retryIsEarlier = retryAt !== null && monitorNextCheckAt !== null
+    && toTimestamp(retryAt) < toTimestamp(monitorNextCheckAt);
+  const source = retryIsEarlier || (retryIsScheduled && (!hasMonitor || runtimeMonitor?.status === "cleared" || (retryAt !== null && monitorNextCheckAt === null)))
+    ? "scheduled-retry" : hasMonitor ? "monitor" : "none";
+  const nextCheckAt = source === "scheduled-retry" ? retryAt : monitorNextCheckAt;
   const attemptCount =
-    runtimeMonitor?.attemptCount ??
-    (hasMonitor ? issue.monitorAttemptCount : null) ??
-    (retryIsScheduled ? scheduledRetry?.scheduledRetryAttempt : null) ??
+    (source === "scheduled-retry" ? scheduledRetry?.scheduledRetryAttempt : runtimeMonitor?.attemptCount ?? issue.monitorAttemptCount) ??
     0;
-  const serviceName = runtimeMonitor?.serviceName ?? policyMonitor?.serviceName ?? null;
+  const serviceName = source === "monitor" ? runtimeMonitor?.serviceName ?? policyMonitor?.serviceName ?? null : null;
 
-  if (runtimeMonitor?.status === "cleared") {
+  if (source === "monitor" && runtimeMonitor?.status === "cleared") {
     return { state: "cleared", source, nextCheckAt, attemptCount, serviceName };
   }
 
@@ -217,7 +237,7 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
     return { state: "none", source, nextCheckAt: null, attemptCount: 0, serviceName: null };
   }
   if (!nextCheckAt) {
-    return { state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled", source, nextCheckAt, attemptCount, serviceName };
+    return { state: source === "scheduled-retry" || attemptCount > 1 ? "retrying" : "scheduled", source, nextCheckAt, attemptCount, serviceName };
   }
 
   const deltaMs = toTimestamp(nextCheckAt) - toTimestamp(now);
@@ -228,7 +248,7 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
     return { state: "due-now", source, nextCheckAt, attemptCount, serviceName };
   }
   return {
-    state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled",
+    state: source === "scheduled-retry" || attemptCount > 1 ? "retrying" : "scheduled",
     source,
     nextCheckAt,
     attemptCount,

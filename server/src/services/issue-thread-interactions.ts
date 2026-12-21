@@ -111,6 +111,7 @@ import type {
 import {
   acceptIssueThreadInteractionSchema,
   askUserQuestionsPayloadSchema,
+  askUserQuestionsQuestionSchema,
   paperclipQuestionSetPayloadSchema,
   questionSetToAskUserQuestionsPayload,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
@@ -279,10 +280,13 @@ export type InteractionResolutionMutationOptions = {
   /** Confirmation accept/reject nested in an outer transaction must defer these
    * effects and flush them with the root database only after its commit. */
   deferConfirmationCommitEffects?: (effect: (committedDb: Db) => Promise<void>) => void;
+  /** The caller has separately authorized recovery of this broken question. */
+  allowBrokenQuestion?: boolean;
   beforeResolveInTransaction?: (tx: DbTransaction) => Promise<void>;
   afterResolveInTransaction?: (
     tx: DbTransaction,
     interaction: IssueThreadInteraction,
+    storedRow?: IssueThreadInteractionRow,
   ) => Promise<void>;
 };
 
@@ -800,6 +804,7 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
 function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
   issue?: { status: string },
+  allowBrokenQuestion = false,
 ): IssueThreadInteraction {
   return hydrateInteraction(
     issue &&
@@ -813,6 +818,7 @@ function hydrateInteractionForIssue(
           resolvedAt: row.updatedAt,
         }
       : row,
+    allowBrokenQuestion || row.status !== "pending",
   );
 }
 
@@ -870,8 +876,20 @@ function adaptStoredLegacyTextQuestionsForList(row: IssueThreadInteractionRow): 
   return changed ? { ...row, payload: { ...payload, questions } as IssueThreadInteractionRow["payload"] } : row;
 }
 
+/** Identify only missing choice options; never relax validation for new input. */
+function hasBrokenQuestionChoices(row: IssueThreadInteractionRow): boolean {
+  if (row.kind !== "ask_user_questions") return false;
+  const adapted = adaptStoredLegacyTextQuestionsForList(row);
+  const parsed = askUserQuestionsPayloadSchema.safeParse(adapted.payload);
+  if (parsed.success || parsed.error.issues.length === 0) return false;
+  return parsed.error.issues.every((issue) =>
+    issue.code === "too_small" && issue.path.length === 3 && issue.path[0] === "questions" && issue.path[2] === "options"
+  );
+}
+
 function hydrateInteraction(
   row: IssueThreadInteractionRow,
+  allowBrokenQuestion = false,
 ): IssueThreadInteraction {
   const storedRequestedResolverPolicy =
     row.requestedResolverPolicy as IssueThreadInteractionResolverPolicy;
@@ -930,6 +948,20 @@ function hydrateInteraction(
         ),
       } satisfies SuggestTasksInteraction;
     case "ask_user_questions":
+      if (allowBrokenQuestion && hasBrokenQuestionChoices(row)) {
+        const payload = adaptStoredLegacyTextQuestionsForList(row).payload as { questions: unknown[] };
+        const questions = payload.questions.flatMap((question) => {
+          const parsed = askUserQuestionsQuestionSchema.safeParse(question);
+          return parsed.success ? [parsed.data] : [];
+        });
+        return {
+          ...base,
+          kind: "ask_user_questions",
+          payload: { version: 1, questions },
+          result: parseStoredInteractionResult(askUserQuestionsResultSchema, row.result, row),
+          recovery: { reason: "missing_choice_options", linkedRunPossible: Boolean(row.sourceRunId) },
+        } satisfies AskUserQuestionsInteraction;
+      }
       return {
         ...base,
         kind: "ask_user_questions",
@@ -5044,6 +5076,7 @@ export function issueThreadInteractionService(
     listForIssue: async (
       issueId: string,
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      options?: { cardRecovery?: boolean },
     ) => {
       const [rows, issue] = await Promise.all([
         db
@@ -5067,8 +5100,16 @@ export function issueThreadInteractionService(
 
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
-        .map((row) => hydrateInteractionForIssue(adaptStoredLegacyTextQuestionsForList(row), issue));
+        .map((row) => hydrateInteractionForIssue(adaptStoredLegacyTextQuestionsForList(row), issue, options?.cardRecovery === true));
       return withAcceptanceReadiness(interactions, issue);
+    },
+
+    isBrokenQuestionForIssue: async (companyId: string, issueId: string, interactionId: string) => {
+      const row = await db.select().from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.id, interactionId),
+      )).then(rows => rows[0]);
+      return !!row && row.status === "pending" && hasBrokenQuestionChoices(row);
     },
 
     getById: async (interactionId: string) => {
@@ -6043,7 +6084,7 @@ export function issueThreadInteractionService(
       if (superseded.length > 0) {
         await emitResolvedInteractionsTelemetry(
           db,
-          superseded.map(hydrateInteraction),
+          superseded.map((row) => hydrateInteraction(row)),
         );
       }
       const interaction = hydrateInteraction(created);
@@ -6839,7 +6880,7 @@ export function issueThreadInteractionService(
                 ),
               )
               .returning();
-            const interactions = updatedRows.map(hydrateInteraction);
+            const interactions = updatedRows.map((row) => hydrateInteraction(row));
             for (const interaction of interactions) {
               await enqueueTerminalIssueInteractionChatPublications(
                 tx as unknown as Db,
@@ -6881,7 +6922,7 @@ export function issueThreadInteractionService(
                 ),
               )
               .returning();
-            const interactions = updatedRows.map(hydrateInteraction);
+            const interactions = updatedRows.map((row) => hydrateInteraction(row));
             for (const interaction of interactions) {
               await enqueueTerminalIssueInteractionChatPublications(
                 tx as unknown as Db,
@@ -7683,6 +7724,15 @@ export function issueThreadInteractionService(
 
       const reason = data.reason?.trim() || null;
       const updated = await db.transaction(async (tx) => {
+        await mutationOptions.beforeResolveInTransaction?.(tx);
+        const locked = await tx.select().from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.id, interactionId),
+          eq(issueThreadInteractions.companyId, issue.companyId),
+          eq(issueThreadInteractions.issueId, issue.id),
+        )).for("update").then(rows => rows[0]);
+        if (!locked || locked.status !== "pending" || locked.kind !== "ask_user_questions") throw interactionAlreadyResolvedError();
+        if (!isDeepStrictEqual(locked.payload, current.payload)) throw conflict("Question changed; refresh and try again");
+        if (hasBrokenQuestionChoices(locked) && !mutationOptions.allowBrokenQuestion) throw forbidden("Question recovery requires an authorized owner");
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
         await notifyChatRunMilestones(tx, current);
         const resolvedAt = new Date();
@@ -7712,8 +7762,8 @@ export function issueThreadInteractionService(
           .returning();
 
         if (!row) throw interactionAlreadyResolvedError();
-        const cancelled = hydrateInteraction(row);
-        await mutationOptions.afterResolveInTransaction?.(tx, cancelled);
+        const cancelled = hydrateInteraction(row, mutationOptions.allowBrokenQuestion);
+        await mutationOptions.afterResolveInTransaction?.(tx, cancelled, locked);
         await enqueueTerminalIssueInteractionChatPublications(
           tx as unknown as Db,
           cancelled,
@@ -7722,7 +7772,7 @@ export function issueThreadInteractionService(
       });
 
       await touchIssue(db, issue.id, issue.companyId);
-      const cancelled = hydrateInteraction(updated);
+      const cancelled = hydrateInteraction(updated, mutationOptions.allowBrokenQuestion);
       await emitInteractionResolvedTelemetry(db, cancelled);
       return cancelled;
     },

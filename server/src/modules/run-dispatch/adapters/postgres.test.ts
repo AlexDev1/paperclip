@@ -35,6 +35,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createPostgresRunDispatchAdapter } from "./postgres.js";
+import { collectDispositionRepairSourceState } from "../../../services/recovery/disposition-repair.js";
 import { settleUnrecoverableExecutions } from "../../../services/execution-recovery-resolution.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { projectTaskInterruption } from "../../../services/task-interruption-presentation.js";
@@ -204,6 +205,26 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     return { companyId, agentId, issueId, sourceId, leaseId: lease!.id, runId, now };
   }
+
+  it.each([false, true])("checks a saved v1 disposition retry after upgrade (changed: %s)", async (changed) => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const now = new Date();
+    await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "in_progress" });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const { fingerprint } = await collectDispositionRepairSourceState(db, { issue: issue!, fingerprintVersion: 1 });
+    const runId = await seedRun({ companyId, agentId, status: "scheduled_retry", now,
+      scheduledRetryReason: "issue_disposition_repair",
+      contextSnapshot: { issueId, retryReason: "issue_disposition_repair", dispositionRepairFingerprint: fingerprint },
+    });
+    if (changed) await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, issueId));
+    const result = await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId, now });
+    if (changed) expect(result).toMatchObject({ outcome: "gate_suppressed" });
+    else expect(result).toMatchObject({ outcome: "promoted" });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    if (changed) expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded" });
+    else expect(run).toMatchObject({ status: "queued" });
+  });
 
   it("keeps one scheduled retry through cleanup and promotes it once after release", async () => {
     const f = await seedCleanupRetry();

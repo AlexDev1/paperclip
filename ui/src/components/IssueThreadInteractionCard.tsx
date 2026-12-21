@@ -1,4 +1,5 @@
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { BrokenQuestionCard } from "./task-chat/BrokenQuestionCard";
 import type { Agent } from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -4303,6 +4304,9 @@ export function IssueThreadInteractionCard({
   // created and stored server-side; only the render is suppressed. Composition
   // sites additionally filter it so no empty slot lingers.
   if (shouldHideInteractionCard(interaction)) return null;
+  if (interaction.kind === "ask_user_questions" && interaction.recovery) {
+    return <BrokenQuestionCard interaction={interaction} onCancel={onCancelInteraction} errorMessage={(error) => error instanceof Error ? error.message : "Unable to cancel question"} />;
+  }
   const isPlan = isPlanConfirmation(interaction);
   const isToolAction =
     interaction.kind === "request_confirmation" && isToolActionConfirmation(interaction);

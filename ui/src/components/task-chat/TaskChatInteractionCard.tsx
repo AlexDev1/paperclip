@@ -81,6 +81,11 @@ export function TaskChatInteractionCard({
   if (interaction.kind === "propose_dashboard_changes") {
     return presentation === "timeline" ? <DashboardChangesCard interaction={interaction} /> : null;
   }
+  if (interaction.kind === "ask_user_questions" && interaction.recovery) {
+    return <div id={anchorId} data-interaction-id={interaction.id} data-testid="task-chat-interaction" className="w-full">
+      <TaskChatCompactInteractionCard interaction={interaction} presentation={presentation} {...cardProps} />
+    </div>;
+  }
   if (coordinatorEnabled && interaction.kind === "suggest_tasks" && !shouldHideInteractionCard(interaction)) {
     return <div id={anchorId} data-interaction-id={interaction.id} data-testid="task-chat-interaction" className="w-full">
       <TaskChatCompactInteractionCard interaction={interaction} presentation={presentation} draftKey={draftKey} {...cardProps} />

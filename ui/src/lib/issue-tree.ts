@@ -70,3 +70,20 @@ export function filterIssueDescendants(rootId: string, items: Issue[]): Issue[] 
 
   return descendants;
 }
+
+/** Count the visible, connected descendants once, regardless of duplicate rows. */
+export function summarizeIssueDescendants(rootId: string, items: Issue[]) {
+  const descendants = filterIssueDescendants(rootId, items);
+  const summary = { total: descendants.length, direct: 0, open: 0, blocked: 0, backlog: 0, done: 0, cancelled: 0 };
+  for (const issue of descendants) {
+    if (issue.parentId === rootId) summary.direct++;
+    if (issue.status === "done") summary.done++;
+    else if (issue.status === "cancelled") summary.cancelled++;
+    else {
+      summary.open++;
+      if (issue.status === "blocked") summary.blocked++;
+      if (issue.status === "backlog") summary.backlog++;
+    }
+  }
+  return summary;
+}
