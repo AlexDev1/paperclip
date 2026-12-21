@@ -8,7 +8,7 @@ import { queryKeys } from "./queryKeys";
 import { mineRevealSourcesQueryKey } from "./inbox-mine-reveal-sources";
 import { readComposerRunSettings } from "../components/task-chat/composer-run-settings";
 import { agentConnection, agentDefaultModel } from "./bulk-agent-settings";
-import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, startPersistedQueryCache } from "./persisted-query-cache";
+import { captureHistoryStart, clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, readHistoryGuard, startPersistedQueryCache } from "./persisted-query-cache";
 
 const auth = vi.hoisted(() => ({ getSession: vi.fn() }));
 vi.mock("@/api/auth", () => ({ authApi: auth }));
@@ -39,6 +39,54 @@ function seed(client: QueryClient, userId = "alice", companyId = "company-one") 
 afterEach(() => { for (const dispose of handles.splice(0)) dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
 
 describe("persisted read cache", () => {
+  it("does not let a late successful detail read clear a newer refusal", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Saved task" });
+    const key = [...queryKeys.issues.comments("TST-1"), "recent"] as const;
+    let resolveRead!: (value: { id: string; identifier: string; companyId: string; title: string }) => void;
+    const pending = first.client.fetchQuery({ queryKey: key, staleTime: 0,
+      queryFn: () => new Promise(resolve => { resolveRead = resolve; }) });
+    await Promise.resolve();
+    await first.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    resolveRead({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "late" });
+    await pending.catch(() => {});
+    const stamp = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], stamp)).toMatchObject({ denied: true, order: "after" });
+  });
+
+  it("tracks refusal order independently of Query GC and invalidates stamps on clear", async () => {
+    const first = setup(); seed(first.client);
+    const before = captureHistoryStart(first.client)!;
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Saved task" });
+    const key = [...queryKeys.issues.comments("task-one"), "recent"] as const;
+    await first.client.fetchQuery({ queryKey: key, queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    first.client.removeQueries({ queryKey: key });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], before)).toMatchObject({ sameSession: true, denied: true, order: "beforeOrEqual" });
+    const after = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], after).order).toBe("after");
+    clearPersistedQueryCache(first.client);
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], after)).toMatchObject({ sameSession: false, denied: true, order: "unknown" });
+  });
+  it("clears only the ref confirmed by a later standalone history read", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one" });
+    const pages = [...queryKeys.issues.comments("task-one"), "pages"] as const;
+    const recent = [...queryKeys.issues.comments("TST-1"), "recent"] as const;
+    const old = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: pages, queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    const before = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], before)).toMatchObject({ denied: true, order: "after" });
+    await first.client.fetchQuery({ queryKey: pages, staleTime: 0, queryFn: async () => [] });
+    const afterPages = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], afterPages)).toMatchObject({ denied: false, order: "after" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], old).order).toBe("beforeOrEqual");
+    expect(readHistoryGuard(first.client, "company-one", ["TST-1"], afterPages)).toMatchObject({ denied: true, order: "after" });
+    await first.client.fetchQuery({ queryKey: recent, queryFn: async () => [] });
+    const afterRecent = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], afterRecent)).toMatchObject({ denied: false, order: "after" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], old).order).toBe("beforeOrEqual");
+  });
   it("restores learned PR status and negative reads without invalidating their demand-driven freshness", () => {
     const first = setup(); seed(first.client);
     const key = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/241");
