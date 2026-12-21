@@ -2767,6 +2767,40 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Stopped");
   });
 
+  it.each([
+    ["legacy", "issue_reassigned", null],
+    ["native", "issue_assignee_changed", "2026-08-25T18:00:00.000Z"],
+  ] as const)("describes %s reassignment without naming an unverified assignee", (runtimeMode, errorCode, startedAt) => {
+    renderThread({
+      comments: [],
+      onAdd: async () => {},
+      linkedRuns: [{
+        runId: `handoff-${runtimeMode}`, runtimeMode, status: "cancelled", errorCode,
+        agentId: "agent-1", agentName: "Runner",
+        adapterType: runtimeMode === "native" ? "paperclip_runner" : "claude_local",
+        createdAt: "2026-08-25T18:00:00.000Z", startedAt,
+        finishedAt: "2026-08-25T18:00:02.000Z",
+      }],
+    });
+    expect(container.textContent).toContain("Assignee changed");
+  });
+
+  it("does not invent an error code when a native failure has none", () => {
+    renderThread({
+      comments: [], onAdd: async () => {},
+      linkedRuns: [{
+        runId: "failure-without-code", runtimeMode: "native", status: "failed",
+        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z",
+        finishedAt: "2026-08-25T18:00:02.000Z",
+      }],
+    });
+    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
+    const disclosure = marker?.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+    if (disclosure) flushSync(() => disclosure.click());
+    expect(container.textContent).not.toContain("native_runner_process_exited");
+  });
+
   it("shows cancellation after native progress without offering a retry", () => {
     nativeTranscriptState.transcriptByRun.set("native-cancelled", [
       assistantEntry("2026-08-25T18:00:01.000Z", "Work was in progress.", "progress"),
@@ -5281,12 +5315,12 @@ describe("TaskChatThread blocker links", () => {
     expect(notices[0]?.textContent).toContain(
       "Blocked byPAP-600Waiting in review",
     );
-    expect(notices[0]?.textContent).toContain("Root blockerPAP-777Actual work");
+    expect(notices[0]?.textContent).toContain("Related blockerPAP-777Actual work");
     expect(notices[1]?.textContent).toContain(
       "Still blocked byPAP-600Waiting in review",
     );
     expect(notices[1]?.textContent).toContain(
-      "Root blocker remainsPAP-777Actual work",
+      "Related blocker remainsPAP-777Actual work",
     );
     for (const notice of notices) {
       expect(notice.querySelector('a[href="/issues/PAP-600"]')).not.toBeNull();
@@ -5530,13 +5564,13 @@ describe("TaskChatThread blocker links", () => {
       "Blocked byPAP-600Selected dependency",
     );
     expect(notices[0]?.textContent).toContain(
-      "Root blockerPAP-650Stalled intermediate review",
+      "Related blockerPAP-650Stalled intermediate review",
     );
     expect(notices[1]?.textContent).toContain(
       "Still blocked byPAP-600Selected dependency",
     );
     expect(notices[1]?.textContent).toContain(
-      "Root blocker remainsPAP-650Stalled intermediate review",
+      "Related blocker remainsPAP-650Stalled intermediate review",
     );
     expect(container.textContent).not.toContain("Unrelated dependency");
     expect(container.textContent).not.toContain("Deeper structural leaf");

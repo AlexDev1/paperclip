@@ -423,6 +423,7 @@ import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
   deliverNativeQuestionResponse,
+  nativeQuestionCancellationIdentity,
   requestNativeQuestionRunCancellation,
   validateNativeQuestionResponseInput,
 } from "../services/native-runtime/native-question-bridge.js";
@@ -5657,18 +5658,15 @@ export function issueRoutes(
     return (await canActorReadProject(req, project)) ? project : null;
   }
 
-  async function assertCanManageIssuePrivacy(
+  async function canManageIssuePrivacy(
     req: Request,
-    res: Response,
     issue: { companyId: string; responsibleUserId: string | null; createdByUserId: string | null; assigneeUserId: string | null },
+    reader: Db = db,
   ) {
-    if (req.actor.type !== "board" || !req.actor.userId) {
-      res.status(403).json({ error: "Only a responsible user, issue owner, or administrator can manage issue privacy" });
-    return false;
-    }
+    if (req.actor.type !== "board" || !req.actor.userId) return false;
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
     const instanceAdmin = req.actor.source !== "cloud_tenant"
-      ? await db
+      ? await reader
           .select({ id: instanceUserRoles.id })
           .from(instanceUserRoles)
           .where(and(
@@ -5684,7 +5682,7 @@ export function issueRoutes(
       || issue.createdByUserId === req.actor.userId
       || issue.assigneeUserId === req.actor.userId
     ) return true;
-    const membership = await db
+    const membership = await reader
       .select({ role: companyMemberships.membershipRole })
       .from(companyMemberships)
       .where(and(
@@ -5695,8 +5693,49 @@ export function issueRoutes(
       ))
       .then((rows) => rows[0] ?? null);
     if (membership && (membership.role === "owner" || membership.role === "admin")) return true;
+    return false;
+  }
+
+  async function assertCanManageIssuePrivacy(
+    req: Request,
+    res: Response,
+    issue: { companyId: string; responsibleUserId: string | null; createdByUserId: string | null; assigneeUserId: string | null },
+  ) {
+    if (await canManageIssuePrivacy(req, issue)) return true;
     res.status(403).json({ error: "Only a responsible user, issue owner, or administrator can manage issue privacy" });
     return false;
+  }
+
+  async function withQuestionRecoveryActions<T extends import("@paperclipai/shared").IssueThreadInteraction>(
+    req: Request,
+    issue: { id: string; companyId: string; responsibleUserId: string | null; createdByUserId: string | null; assigneeUserId: string | null; status: string },
+    interactions: T[],
+  ): Promise<T[]> {
+    if (!interactions.some(item => item.kind === "ask_user_questions" && item.recovery && item.status === "pending")) return interactions;
+    const closed = issue.status === "done" || issue.status === "cancelled";
+    const allowed = !closed && await canManageIssuePrivacy(req, issue);
+    const reason = allowed ? null : closed ? "The task is already closed." : "Only a responsible user, issue owner, or administrator can cancel this question.";
+    const nativeReason = "Cannot verify the associated native run. Review it before cancelling this question.";
+    const candidates = interactions.filter(item => item.kind === "ask_user_questions" && item.recovery && item.status === "pending" && item.sourceRunId).map(item => item.id);
+    const unverified = new Set<string>();
+    if (allowed && candidates.length) {
+      const rows = await db.select({ interaction: issueThreadInteractions }).from(issueThreadInteractions)
+        .innerJoin(heartbeatRuns, and(
+          eq(heartbeatRuns.id, issueThreadInteractions.sourceRunId),
+          eq(heartbeatRuns.companyId, issue.companyId),
+          eq(heartbeatRuns.nativeIssueId, issue.id),
+          eq(heartbeatRuns.runtimeMode, "native"),
+          inArray(heartbeatRuns.status, ["queued", "running"]),
+        )).where(and(
+          eq(issueThreadInteractions.companyId, issue.companyId),
+          eq(issueThreadInteractions.issueId, issue.id),
+          inArray(issueThreadInteractions.id, candidates),
+        ));
+      for (const row of rows) if (!nativeQuestionCancellationIdentity(row.interaction)) unverified.add(row.interaction.id);
+    }
+    return interactions.map(item => item.kind === "ask_user_questions" && item.recovery && item.status === "pending"
+      ? { ...item, recovery: { ...item.recovery, canCancel: allowed && !unverified.has(item.id), cancelDeniedReason: unverified.has(item.id) ? nativeReason : reason } } as T
+      : item);
   }
 
   async function resolveManagedIssueForPrivacy(
@@ -8741,22 +8780,31 @@ export function issueRoutes(
       id: string;
       companyId: string;
       channelId?: string | null;
+      identifier: string | null;
+      title: string;
+      status: string;
+      assigneeAgentId: string | null;
+      assigneeUserId: string | null;
     },
   >(
     req: Request,
     issue: T,
     time: <R>(phase: "documents" | "work_products", read: () => Promise<R>) => Promise<R> = (_phase, read) => read(),
   ) {
-    const [documentPayload, workProducts, channelPath] = await Promise.all([
+    const [documentPayload, workProducts, channelPath, visibleBlockerSummary, wakeRequestSnapshot] = await Promise.all([
       time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
       time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       resolveVisibleChannelPathForIssue(req, issue),
+      readVisibleBlockerSummary(req, issue),
+      readWakeRequestSnapshot(issue),
     ]);
     return {
       ...stripIssueClaimTokenHash(issue),
       ...documentPayload,
       workProducts,
       channelPath,
+      visibleBlockerSummary,
+      wakeRequestSnapshot,
     };
   }
 
@@ -8831,7 +8879,7 @@ export function issueRoutes(
       })),
       activitySvc.forIssue(issue.id, 50, issue.companyId).then(rows => activitySvc.withActorNames(rows)),
       activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true }),
-      issueThreadInteractionService(db).listForIssue(issue.id),
+      issueThreadInteractionService(db).listForIssue(issue.id, undefined, { cardRecovery: req.actor.type === "board" }),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
       issueRunPresence.liveRuns(issue),
       issueRunPresence.activeRun(issue),
@@ -8841,7 +8889,7 @@ export function issueRoutes(
       ...recentCommentsAndFacts,
       recentActivity,
       recentRuns,
-      interactions: interactions.map(presentReviewQuestion),
+      interactions: (await withQuestionRecoveryActions(req, issue, interactions)).map(presentReviewQuestion),
       attachments,
       liveRuns,
       activeRun,
@@ -10367,6 +10415,103 @@ export function issueRoutes(
     );
   });
 
+  // This endpoint walks only readable, open formal blockers. A hidden edge or
+  // traversal limit makes the visible path incomplete, never a claimed root.
+  type BlockerPathIssue = { id: string; companyId: string; identifier: string | null; title: string; status: string; assigneeAgentId: string | null; assigneeUserId: string | null };
+  async function readVisibleBlockerPaths(req: Request, issue: BlockerPathIssue) {
+    type Node = { id: string; identifier: string | null; title: string; status: string; assigneeAgentId: string | null; assigneeUserId: string | null };
+    type Path = { nodes: Node[]; complete: boolean };
+    const root: Node = { id: issue.id, identifier: issue.identifier, title: issue.title, status: issue.status, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId };
+    let frontier: Path[] = [{ nodes: [root], complete: false }];
+    const paths: Path[] = [];
+    const maxNodes = 200;
+    let visitedRows = 0;
+    for (let depth = 0; depth < 8 && frontier.length; depth++) {
+      const ids = [...new Set(frontier.map(path => path.nodes[path.nodes.length - 1]!.id))];
+      const rows = await db.select({
+        parentId: issueRelations.relatedIssueId, id: issueRows.id, companyId: issueRows.companyId,
+        projectId: issueRows.projectId, issueParentId: issueRows.parentId,
+        identifier: issueRows.identifier, title: issueRows.title, status: issueRows.status,
+        assigneeAgentId: issueRows.assigneeAgentId, assigneeUserId: issueRows.assigneeUserId,
+      }).from(issueRelations).innerJoin(issueRows, eq(issueRows.id, issueRelations.issueId)).where(and(
+        eq(issueRelations.companyId, issue.companyId), eq(issueRows.companyId, issue.companyId),
+        eq(issueRelations.type, "blocks"), inArray(issueRelations.relatedIssueId, ids),
+        notInArray(issueRows.status, ["done", "cancelled"]),
+      )).orderBy(asc(issueRows.identifier), asc(issueRows.id)).limit(maxNodes - visitedRows + 1);
+      const capped = rows.length > maxNodes - visitedRows;
+      const admitted = rows.slice(0, maxNodes - visitedRows);
+      visitedRows += admitted.length;
+      const readable = await filterIssuesForActor(req, admitted.map(row => ({ ...row, parentId: row.issueParentId })));
+      const allowed = new Set(readable.map(row => row.id));
+      const next: Path[] = [];
+      for (const path of frontier) {
+        const parent = path.nodes[path.nodes.length - 1]!;
+        const edges = admitted.filter(row => row.parentId === parent.id);
+        const incomplete = capped || edges.some(row => !allowed.has(row.id) || path.nodes.some(node => node.id === row.id));
+        const visible = edges.filter(row => allowed.has(row.id) && !path.nodes.some(node => node.id === row.id));
+        if (!visible.length || incomplete) paths.push({ nodes: path.nodes, complete: !incomplete && !visible.length });
+        for (const row of visible) {
+          if (next.length + paths.length >= maxNodes) { paths.push({ nodes: path.nodes, complete: false }); break; }
+          next.push({ nodes: [...path.nodes, { id: row.id, identifier: row.identifier, title: row.title, status: row.status, assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId }], complete: false });
+        }
+      }
+      frontier = next;
+      if (capped) break;
+    }
+    paths.push(...frontier.map(path => ({ ...path, complete: false })));
+    const seenRoots = new Set<string>();
+    return paths.filter(path => {
+      if (path.nodes.length === 1 && path.complete) return false;
+      if (!path.complete) return true;
+      const id = path.nodes[path.nodes.length - 1]!.id;
+      if (seenRoots.has(id)) return false;
+      seenRoots.add(id);
+      return true;
+    });
+  }
+
+  async function readVisibleBlockerSummary(req: Request, issue: BlockerPathIssue) {
+    if (issue.status === "done" || issue.status === "cancelled") return null;
+    try {
+      const paths = await readVisibleBlockerPaths(req, issue);
+      return {
+        roots: paths.filter(path => path.complete && path.nodes.length > 1).map(path => ({
+          direct: path.nodes[1]!, root: path.nodes[path.nodes.length - 1]!,
+        })),
+        complete: paths.every(path => path.complete),
+      };
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id }, "blocker summary unavailable");
+      return null;
+    }
+  }
+
+  async function readWakeRequestSnapshot(issue: Pick<BlockerPathIssue, "id" | "companyId" | "status">) {
+    if (issue.status === "done" || issue.status === "cancelled") return null;
+    try {
+      const pending = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId),
+        inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+        or(
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+          sql`${agentWakeupRequests.payload}->>'taskId' = ${issue.id}`,
+          sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId' = ${issue.id}`,
+          sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId' = ${issue.id}`,
+        ),
+      )).limit(1);
+      return { pending: pending.length > 0, observedAt: new Date().toISOString() };
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id }, "wake request snapshot unavailable");
+      return null;
+    }
+  }
+
+  router.get("/issues/:id/diagnostics/blocker-paths", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    res.json({ paths: await readVisibleBlockerPaths(req, issue) });
+  });
+
   router.get("/issues/:id/diagnostics/blockers", async (req, res) => {
     const id = req.params.id as string;
     const issue = await getAccessibleResource(
@@ -10559,6 +10704,8 @@ export function issueRoutes(
       currentExecutionWorkspace,
       workProducts,
       createdFrom,
+      visibleBlockerSummary,
+      wakeRequestSnapshot,
     ] = await Promise.all([
       timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
       timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
@@ -10588,6 +10735,8 @@ export function issueRoutes(
         : Promise.resolve(null)),
       timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
+      readVisibleBlockerSummary(req, issue),
+      readWakeRequestSnapshot(issue),
     ]);
     const [recoveryActionsByRelationIssue, revalidatedActiveRecoveryAction, mentionedProjects, stalledDependencies] = await Promise.all([
       timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),
@@ -10638,6 +10787,8 @@ export function issueRoutes(
       // Always present, so a cleared stall replaces the cached list.
       stalledDependencies,
       blockedBy: visibleRelations.blockedBy,
+      visibleBlockerSummary,
+      wakeRequestSnapshot,
       blocks: visibleRelations.blocks,
       relatedWork: visibleReferenceSummary,
       referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
@@ -19127,13 +19278,13 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const interactions =
-      await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+      await issueThreadInteractionService(db).listForIssue(issue.id, issue, { cardRecovery: req.actor.type === "board" });
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       await recordDeclinedInteractionRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
-    res.json(req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion));
+    res.json(req.actor.type === "agent" ? interactions : (await withQuestionRecoveryActions(req, issue, interactions)).map(presentReviewQuestion));
   });
 
   router.post(
@@ -20224,6 +20375,10 @@ export function issueRoutes(
       }
       assertBoard(req);
 
+      const interactionService = issueThreadInteractionService(db);
+      const brokenQuestion = await interactionService.isBrokenQuestionForIssue(issue.companyId, issue.id, interactionId);
+      if (brokenQuestion && !(await assertCanManageIssuePrivacy(req, res, issue))) return;
+
       const actor = getActorInfo(req);
       // Who the card was for, read before the cancel (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
@@ -20233,9 +20388,7 @@ export function issueRoutes(
         actor.actorType === "user" ? actor.actorId : null,
       );
       let nativeRunId: string | null = null;
-      const interaction = await issueThreadInteractionService(
-        db,
-      ).cancelQuestions(
+      const interaction = await interactionService.cancelQuestions(
         issue,
         interactionId,
         req.body,
@@ -20244,16 +20397,38 @@ export function issueRoutes(
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
         {
-          afterResolveInTransaction: async (tx, resolved) => {
+          allowBrokenQuestion: brokenQuestion,
+          beforeResolveInTransaction: brokenQuestion ? async (tx) => {
+            const [lockedIssue] = await tx.select({
+              companyId: issueRows.companyId,
+              responsibleUserId: issueRows.responsibleUserId,
+              createdByUserId: issueRows.createdByUserId,
+              assigneeUserId: issueRows.assigneeUserId,
+            }).from(issueRows).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId))).for("update");
+            if (!lockedIssue || !(await canManageIssuePrivacy(req, lockedIssue, tx as unknown as Db))) {
+              throw forbidden("Question recovery requires an authorized owner");
+            }
+          } : undefined,
+          afterResolveInTransaction: async (tx, resolved, storedRow) => {
             if (resolved.kind !== "ask_user_questions") return;
             nativeRunId = await requestNativeQuestionRunCancellation(
               tx,
-              resolved,
+              brokenQuestion && storedRow ? storedRow : resolved,
               {
                 kind: "interaction_cancelled",
                 interactionId: resolved.id,
               },
             );
+            if (brokenQuestion && storedRow?.sourceRunId && !nativeRunId) {
+              const [activeRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.id, storedRow.sourceRunId),
+                eq(heartbeatRuns.companyId, issue.companyId),
+                eq(heartbeatRuns.nativeIssueId, issue.id),
+                eq(heartbeatRuns.runtimeMode, "native"),
+                inArray(heartbeatRuns.status, ["queued", "running"]),
+              )).for("update");
+              if (activeRun) throw conflict("Cannot verify the associated native run. Review it before cancelling this question.");
+            }
           },
         },
       );

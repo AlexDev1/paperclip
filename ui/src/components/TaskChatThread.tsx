@@ -19,6 +19,7 @@ import {
 } from "@/lib/issue-detail-performance";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
+import { issueRunHandoffLabel } from "@/lib/issue-run-handoff";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
@@ -1895,13 +1896,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           source.status === "interrupted");
       if (sourceHasNativeStop) {
         settledRunIds.add(source.id);
-        const code =
-          meta?.errorCode ??
-          (source.status === "timed_out"
-            ? "native_runner_timed_out"
-            : "native_runner_process_exited");
+        const handoffLabel = issueRunHandoffLabel(source.status, meta?.errorCode);
+        const code = meta?.errorCode ?? "";
         const label =
-          code === "native_provider_runtime_missing" && source.status === "failed"
+          handoffLabel ?? (code === "native_provider_runtime_missing" && source.status === "failed"
             ? "Runtime missing"
             : code === "native_provider_model_rejected" && source.status === "failed"
             ? "Model unavailable"
@@ -1919,13 +1917,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 ? "Run interrupted"
                 : source.status === "timed_out"
                   ? "Run timed out"
-                  : "Run failed";
+                  : "Run failed");
         const responseBoundary = sourceHasNativeResponse
           ? " after returning a final response"
           : "";
         const detail =
           source.status === "cancelled"
-            ? `The run was cancelled${responseBoundary}.`
+            ? handoffLabel ? `The assignee changed; the run was cancelled${responseBoundary} (${code}).` : `The run was cancelled${responseBoundary}.`
             : source.status === "interrupted"
               ? `The run was interrupted${responseBoundary}.`
               : code === "native_provider_runtime_missing"
@@ -1947,8 +1945,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   : code === "provider_frame_too_large"
                     ? "Provider output exceeded the safe limit."
                     : source.status === "timed_out"
-                      ? `The runner timed out${responseBoundary} (${code}).`
-                      : `The runner stopped${responseBoundary} (${code}).`;
+                      ? `The runner timed out${responseBoundary}${code ? ` (${code})` : ""}.`
+                      : `The runner stopped${responseBoundary}${code ? ` (${code})` : ""}.`;
         const id = `${source.id}:failure`;
         const runAgent = meta?.agentId
           ? agentMap?.get(meta.agentId)
@@ -1996,7 +1994,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       );
       if (sourceHasLegacyStop) {
         settledRunIds.add(source.id);
-        const code = meta?.errorCode ?? "native_runner_process_exited";
+        const handoffLabel = issueRunHandoffLabel(source.status, meta?.errorCode);
+        const code = meta?.errorCode ?? "";
         const retryDetail = meta?.scheduledRetryAt
           ? "Retry scheduled automatically."
           : canRetryFailedRun
@@ -2016,6 +2015,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? aiRequest.status === "pending"
             ? "Use the connection card below to continue."
             : "This run stopped because its AI account was unavailable."
+          : handoffLabel ? `The assignee changed; the run was cancelled (${code}).`
           : source.status === "cancelled"
             ? code === "execution_reconciliation_required"
               ? "The previous execution must be checked before this task can continue. Your message is preserved. View the stopped run for details."
@@ -2024,7 +2024,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? `Provider output exceeded the safe limit. ${retryDetail}`
             : code.startsWith("workspace_git_scan_")
             ? `Workspace setup failed before the agent started. ${retryDetail}`
-            : `The run failed (${code}). ${retryDetail}`;
+            : `The run failed${code ? ` (${code})` : ""}. ${retryDetail}`;
         const id = `${source.id}:failure`;
         if (!historical && (!props.interruption || credentialAccess)) entriesWithFailures.push({
           ms: toMs(meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt),
@@ -2034,7 +2034,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             id,
             kind: "marker",
             variant: "interrupted",
-            label: branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : source.status === "cancelled" ? (meta?.startedAt ? "Stopped" : "Couldn't start") : "Run failed",
+            label: handoffLabel ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : source.status === "cancelled" ? (meta?.startedAt ? "Stopped" : "Couldn't start") : "Run failed"),
             runId: source.status === "cancelled" ? undefined : source.id,
             ...(branchUnavailable || aiRequest?.status === "pending" ? { retryable: false } : {}),
             ...(restoreFailed ? {

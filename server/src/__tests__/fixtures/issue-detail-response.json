@@ -17,6 +17,7 @@
   "title": "Detail task",
   "titleNeedsGeneration": false,
   "description": "Uses [@Detail project](project://<id:2>)",
+  "communicationPreferences": null,
   "status": "in_progress",
   "scope": "board",
   "statusVersion": 0,

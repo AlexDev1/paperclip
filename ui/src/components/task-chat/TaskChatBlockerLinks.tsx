@@ -216,9 +216,11 @@ export function TaskChatBlockerLinks({
 }) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const directLabel = streamlined && placement === "bottom" ? "Still blocked by" : "Blocked by";
+  // Attention may identify an intermediate task. The verified formal root is
+  // shown only after the separately authorized blocker path is loaded.
   const rootLabel = streamlined
-    ? placement === "bottom" ? "Root blocker remains" : "Root blocker"
-    : "Ultimately blocked by";
+    ? placement === "bottom" ? "Related blocker remains" : "Related blocker"
+    : "Related blocker";
   return (
     <div
       aria-label="Task blockers"

@@ -39,6 +39,7 @@ import {
 } from "./ProviderTraceStatusBadge";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { issueRunHandoffLabel } from "@/lib/issue-run-handoff";
 
 type IssueRunLedgerProps = {
   issueId: string;
@@ -346,6 +347,8 @@ function stopReasonLabel(run: RunForIssue) {
 }
 
 function stopStatusLabel(run: LedgerRun, stopReason: string | null) {
+  const handoffLabel = issueRunHandoffLabel(run.status, run.errorCode);
+  if (handoffLabel) return `${handoffLabel} (${run.errorCode})`;
   if (stopReason) return stopReason;
   if (run.status === "scheduled_retry") return "Retry pending";
   if (run.status === "queued") return "Waiting to start";

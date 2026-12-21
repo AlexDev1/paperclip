@@ -326,6 +326,7 @@ export function buildIssueThreadInteractionSummary(
     return "Proposed dashboard changes";
   }
 
+  if (interaction.recovery) return interaction.status === "pending" ? "Question needs recovery" : "Damaged question closed";
   const count = interaction.payload.questions.length;
   if (interaction.status === "answered") {
     return count === 1 ? "Answered 1 question" : `Answered ${count} questions`;
@@ -464,6 +465,7 @@ export function isDegenerateAskUserQuestions(
   interaction: IssueThreadInteraction,
 ): boolean {
   if (interaction.kind !== "ask_user_questions") return false;
+  if (interaction.recovery) return false;
   const questions = interaction.payload.questions;
   if (questions.length === 0) return true;
   return questions.every(isDegenerateAskUserQuestion);

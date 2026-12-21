@@ -1,6 +1,7 @@
 import { subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
+import express from "express";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import request from "supertest";
@@ -51,6 +52,8 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import { agentService } from "../services/agents.js";
 import { boardSessionApp, seedBoardRouteFixture } from "./helpers/route-census-fixture.js";
+import { issueRoutes } from "../routes/issues.js";
+import { errorHandler } from "../middleware/error-handler.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -3752,6 +3755,154 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     ["canonical question with a different id", { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "other", prompt: "Q?", required: true, answerMode: "text" }] }, questions: [{ id: "q", prompt: "Q?", selectionMode: "single", allowOther: true, options: [] }] }],
     ["canonical select question", { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "q", prompt: "Q?", required: true, answerMode: "single_select", options: [{ id: "yes", label: "Yes" }] }] }, questions: [{ id: "q", prompt: "Q?", selectionMode: "single", allowOther: true, options: [] }] }],
   ];
+
+  it("keeps a broken stored choice recoverable from the issue card", async () => {
+    const fixture = await seedBoardRouteFixture(db, `Broken choice ${randomUUID()}`, 0);
+    const [broken] = await db.insert(issueThreadInteractions).values({
+      companyId: fixture.companyId, issueId: fixture.issue.id,
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "none",
+      payload: { version: 1, questions: [
+        { id: "q", prompt: "Choose?", selectionMode: "single", options: [] },
+        { id: "intact", prompt: "Intact question?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] },
+      ] },
+      createdByUserId: fixture.userId,
+    }).returning();
+    const [valid] = await db.insert(issueThreadInteractions).values({
+      companyId: fixture.companyId, issueId: fixture.issue.id,
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "none",
+      payload: { version: 1, questions: [{ id: "valid", prompt: "Choose?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] },
+      createdByUserId: fixture.userId,
+    }).returning();
+    const app = boardSessionApp(db, () => fixture.userId);
+    const base = `/api/issues/${fixture.issue.id}`;
+    const otherUser = `user-${randomUUID()}`;
+    await seedQuestionUser(fixture.companyId, otherUser);
+    const unprivileged = boardSessionApp(db, () => otherUser);
+    const denied = await request(unprivileged).post(`${base}/interactions/${broken!.id}/cancel`).send({});
+    expect([403, 404]).toContain(denied.status);
+    const foreign = await seedBoardRouteFixture(db, `Foreign recovery ${randomUUID()}`, 0);
+    expect((await request(boardSessionApp(db, () => foreign.userId)).post(`${base}/interactions/${broken!.id}/cancel`).send({})).status).toBe(404);
+    const agentApp = express();
+    agentApp.use(express.json());
+    agentApp.use((req, _res, next) => {
+      req.actor = { type: "agent", source: "agent_jwt", agentId: fixture.agent.id, companyId: fixture.companyId,
+        onBehalfOfUserId: fixture.userId, onBehalfOfMemberships: [{ companyId: fixture.companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    agentApp.use("/api", issueRoutes(db, {} as never));
+    agentApp.use(errorHandler);
+    const agentAttempt = await request(agentApp).post(`${base}/interactions/${broken!.id}/cancel`).send({});
+    expect(agentAttempt.status).toBe(403);
+    expect(agentAttempt.body.error).toContain("Agent actors cannot cancel");
+    const card = await request(app).get(base);
+    const list = await request(app).get(`${base}/interactions`);
+    const pending = await request(app).get(`${base}/interactions?status=pending`);
+    const bootstrap = await request(app).get(`${base}/chat-bootstrap`);
+    const close = await request(app).patch(base).send({ status: "done" });
+    const cancel = await request(app).post(`${base}/interactions/${broken!.id}/cancel`).send({ reason: "Invalid stored choice" });
+    expect(card.status).toBe(200);
+    expect(list.status).toBe(200);
+    expect(pending.status).toBe(200);
+    expect(bootstrap.status).toBe(200);
+    expect(list.body.find((item: { id: string }) => item.id === broken!.id)?.recovery).toEqual({ reason: "missing_choice_options", linkedRunPossible: false, canCancel: true, cancelDeniedReason: null });
+    expect(bootstrap.body.interactions.find((item: { id: string }) => item.id === broken!.id)?.recovery.canCancel).toBe(true);
+    expect(list.body.find((item: { id: string }) => item.id === broken!.id)?.payload.questions.map((question: { id: string }) => question.id)).toEqual(["intact"]);
+    expect(list.body.find((item: { id: string }) => item.id === valid!.id)?.payload.questions[0].options).toEqual([{ id: "yes", label: "Yes" }]);
+    expect(close.status).toBe(400);
+    expect(cancel.status).toBe(200);
+    expect(cancel.body.status).toBe("cancelled");
+    expect((await request(app).get(`${base}/interactions`)).status).toBe(200);
+    expect((await request(app).post(`${base}/interactions/${broken!.id}/cancel`).send({})).status).toBe(409);
+    const [concurrent] = await db.insert(issueThreadInteractions).values({
+      companyId: fixture.companyId, issueId: fixture.issue.id,
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "none",
+      payload: { version: 1, questions: [{ id: "race", prompt: "Choose?", selectionMode: "single", options: [] }] },
+      createdByUserId: fixture.userId,
+    }).returning();
+    const race = await Promise.all([
+      request(app).post(`${base}/interactions/${concurrent!.id}/cancel`).send({}),
+      request(app).post(`${base}/interactions/${concurrent!.id}/cancel`).send({}),
+    ]);
+    expect(race.map(response => response.status).sort()).toEqual([200, 409]);
+    expect((await request(app).post(`${base}/interactions/${valid!.id}/cancel`).send({})).status).toBe(200);
+    expect((await request(app).patch(base).send({ status: "done" })).status).toBe(200);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, fixture.issue.id));
+    expect(activity.filter(item => item.action === "issue.thread_interaction_cancelled")).toHaveLength(3);
+  });
+
+  it("resolves a concurrent question answer and cancellation only once", async () => {
+    const fixture = await seedBoardRouteFixture(db, `Question race ${randomUUID()}`, 0);
+    const [question] = await db.insert(issueThreadInteractions).values({
+      companyId: fixture.companyId, issueId: fixture.issue.id,
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "none",
+      payload: { version: 1, questions: [{ id: "q", prompt: "Choose?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] },
+      createdByUserId: fixture.userId,
+    }).returning();
+    const app = boardSessionApp(db, () => fixture.userId);
+    const base = `/api/issues/${fixture.issue.id}/interactions/${question!.id}`;
+    const outcomes = await Promise.all([
+      request(app).post(`${base}/respond`).send({ answers: [{ questionId: "q", optionIds: ["yes"] }] }),
+      request(app).post(`${base}/cancel`).send({}),
+    ]);
+    expect(outcomes.map(response => response.status).sort()).toEqual([200, 409]);
+    const [saved] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, question!.id));
+    expect(["answered", "cancelled"]).toContain(saved!.status);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, fixture.issue.id));
+    expect(activity.filter(row => ["issue.thread_interaction_answered", "issue.thread_interaction_cancelled"].includes(row.action))).toHaveLength(1);
+  });
+
+  it("records cancellation of a native run bound to a broken stored choice", async () => {
+    const fixture = await seedBoardRouteFixture(db, `Broken native choice ${randomUUID()}`, 0);
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId, agentId: fixture.agent.id, status: "running",
+      runtimeMode: "native", nativeIssueId: fixture.issue.id, nativePhase: "awaiting_input",
+      contextSnapshot: { issueId: fixture.issue.id },
+    }).returning();
+    const [broken] = await db.insert(issueThreadInteractions).values({
+      companyId: fixture.companyId, issueId: fixture.issue.id, sourceRunId: run!.id,
+      idempotencyKey: `paperclip-runner-question:${run!.id}:question-1`,
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "none",
+      payload: { version: 1, runtimeRequestId: "question-1", questionSet: {
+        schema: "paperclip.question_set.v1", questions: [{ id: "q", prompt: "Choose?", required: true,
+          answerMode: "single_select", options: [{ id: "yes", label: "Yes" }] }],
+      }, questions: [{ id: "q", prompt: "Choose?", selectionMode: "single", options: [] }] },
+      createdByUserId: fixture.userId,
+    }).returning();
+    const app = boardSessionApp(db, () => fixture.userId);
+    const base = `/api/issues/${fixture.issue.id}/interactions`;
+    const list = await request(app).get(base);
+    expect(list.status).toBe(200);
+    expect(list.body.find((item: { id: string }) => item.id === broken!.id)?.recovery)
+      .toMatchObject({ linkedRunPossible: true, canCancel: true });
+    expect((await request(app).post(`${base}/${broken!.id}/cancel`).send({})).status).toBe(200);
+    const [savedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    expect(savedRun!.contextSnapshot?.nativeQuestionCancellation).toMatchObject({
+      issueId: fixture.issue.id, kind: "interaction_cancelled", interactionId: broken!.id,
+    });
+  });
+
+  it("refuses damaged question recovery when an active native run cannot be verified", async () => {
+    const fixture = await seedBoardRouteFixture(db, `Unverified native choice ${randomUUID()}`, 0);
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: fixture.companyId, agentId: fixture.agent.id,
+      status: "running", runtimeMode: "native", nativeIssueId: fixture.issue.id, nativePhase: "awaiting_input" }).returning();
+    const [broken] = await db.insert(issueThreadInteractions).values({ companyId: fixture.companyId, issueId: fixture.issue.id,
+      sourceRunId: run!.id, idempotencyKey: `paperclip-runner-question:${run!.id}:question-1`, kind: "ask_user_questions",
+      status: "pending", continuationPolicy: "none", createdByUserId: fixture.userId,
+      payload: { version: 1, runtimeRequestId: "question-1", questions: [{ id: "q", prompt: "Choose?", selectionMode: "single", options: [] }] } }).returning();
+    const app = boardSessionApp(db, () => fixture.userId);
+    const base = `/api/issues/${fixture.issue.id}/interactions`;
+    const list = await request(app).get(base);
+    expect(list.body.find((item: { id: string }) => item.id === broken!.id)?.recovery)
+      .toMatchObject({ linkedRunPossible: true, canCancel: false, cancelDeniedReason: expect.stringContaining("native run") });
+    const cancelled = await request(app).post(`${base}/${broken!.id}/cancel`).send({});
+    expect(cancelled.status).toBe(409);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, broken!.id)))[0]?.status).toBe("pending");
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0]?.status).toBe("running");
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+    const afterRun = await request(app).get(base);
+    expect(afterRun.body.find((item: { id: string }) => item.id === broken!.id)?.recovery.canCancel).toBe(true);
+    expect((await request(app).post(`${base}/${broken!.id}/cancel`).send({})).status).toBe(200);
+  });
 
   it.each(invalidLegacyPayloads)("keeps unconfirmed or invalid legacy text projections strict (%s)", async (_label, payload) => {
     const { companyId, issueId } = await seedConfirmationIssue("Invalid legacy question projection");

@@ -30,6 +30,8 @@ import { inUuidArray } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureText } from "./run-failure-diagnostics.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -625,6 +627,32 @@ export function activityService(db: Db) {
       const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
 
       if (runs.length === 0) return [];
+      // Only the most recent run contributes a card summary. Redact registered
+      // values and SQL before taking the first line; failure to load the
+      // registry is a reason to omit the text, never to return the raw value.
+      let safeFailure: string | null = null;
+      const latest = runs[0];
+      if (latest?.status === "failed") {
+        try {
+          const rawFailure = await db.select({ error: heartbeatRuns.error }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, latest.runId)))
+            .then(rows => rows[0]?.error ?? null);
+          if (!rawFailure) throw new Error("No failure text");
+          const redact = await createRunSecretRedactionRegistry(db).redactorForRun(companyId, latest.runId, viewerUserId);
+          const redacted = redactRunFailureSecretValues(
+            redact({ error: rawFailure, resultJson: latest.resultJson }).error,
+            collectRunFailureSecretValues(process.env, [], { hostProcess: true }),
+            collectRunFailureHostTokenSecrets(process.env),
+          );
+          const line = sanitizeRunFailureText(redacted, 4000).split(/\r?\n/).find(value => value.trim())?.trim() ?? "";
+          // Do not disclose destinations, addresses, or raw shell/SQL input.
+          if (line && !/(?:https?|wss?|postgres(?:ql)?):\/\/|\b(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+|[a-z0-9-]+:\d{2,5})\b|\b[0-9a-f]*:[0-9a-f:]+\b|(?:^|\s)\/[\w./-]+|\b(?:select|insert|update|delete)\s+.+\b(?:from|into|set|where)\b/i.test(line)) {
+            safeFailure = line.slice(0, 300);
+          }
+        } catch {
+          safeFailure = null;
+        }
+      }
       const runIds = runs.map((run) => run.runId);
       if (runIds.length === 0) return [];
 
@@ -729,6 +757,7 @@ export function activityService(db: Db) {
               : null;
         return {
           ...run,
+          safeError: run.runId === latest?.runId ? safeFailure : null,
           failureCause: normalizeRunFailureCause(run.failureCause),
           resultJson: run.resultJson ? {
             ...run.resultJson,

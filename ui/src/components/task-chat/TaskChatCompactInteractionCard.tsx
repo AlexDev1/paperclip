@@ -42,6 +42,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
+import { BrokenQuestionCard } from "./BrokenQuestionCard";
 import { describeInteractionAudience } from "@/lib/interaction-audience";
 import { interactionResolutionErrorMessage } from "@/lib/interaction-resolution-error";
 import {
@@ -1883,6 +1884,9 @@ export function TaskChatCompactInteractionCard({
   });
   const errorMessage = (error: unknown) =>
     interactionResolutionErrorMessage(error, audience);
+  if (interaction.kind === "ask_user_questions" && interaction.recovery) {
+    return <BrokenQuestionCard interaction={interaction} onCancel={presentation === "timeline" ? onCancelInteraction : undefined} errorMessage={errorMessage} />;
+  }
   const audienceLabel =
     interaction.status === "pending" && !audience.isOpen
       ? audience.shortSummary

@@ -1262,6 +1262,7 @@ export type {
   IssueExecutionMonitorState,
   IssueRelation,
   IssueRelationIssueSummary,
+  IssueVisibleBlockerSummary,
   IssueExecutionPolicy,
   RequiredQualityReview,
   QualityReviewBinding,

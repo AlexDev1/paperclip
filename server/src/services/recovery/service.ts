@@ -3465,6 +3465,22 @@ export function recoveryService(
     });
   }
 
+  function sameDispositionRepairSeries(
+    action: Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>>,
+    issue: RecoveryIssue,
+    fingerprint: string,
+  ) {
+    if (action?.kind !== "deliberate_wait_without_target") return false;
+    if (action.fingerprint === fingerprint) return true;
+    // A snapshot can change without restoring a wait. Legacy episodes have
+    // independent budgets. Pre-v2 actions did not record the source status.
+    return issue.status === "in_progress" && issue.assigneeAgentId !== null &&
+      action.ownerType === "agent" && action.ownerAgentId === issue.assigneeAgentId &&
+      (action.evidence?.sourceStatus ?? "in_progress") === issue.status &&
+      action.fingerprint.startsWith("disposition_repair:") &&
+      fingerprint.startsWith("disposition_repair:");
+  }
+
   async function ensureDispositionRepairAction(input: {
     issue: RecoveryIssue;
     latestRun: LatestIssueRun;
@@ -3476,11 +3492,7 @@ export function recoveryService(
       input.issue.companyId,
       input.issue.id,
     );
-    if (
-      active &&
-      (active.kind !== "deliberate_wait_without_target" ||
-        active.fingerprint !== input.fingerprint)
-    ) {
+    if (active && !sameDispositionRepairSeries(active, input.issue, input.fingerprint)) {
       await recoveryActionsSvc.resolveActiveForIssue({
         companyId: input.issue.companyId,
         sourceIssueId: input.issue.id,
@@ -3526,6 +3538,7 @@ export function recoveryService(
         latestRunId: input.latestRun?.id ?? null,
         latestRunStatus: input.latestRun?.status ?? null,
         latestRunErrorCode: input.latestRun?.errorCode ?? null,
+        sourceStatus: input.issue.status,
         sourceStateFingerprint: input.fingerprint,
         terminalReason: null,
       },
@@ -3704,6 +3717,12 @@ export function recoveryService(
       .update(issueRecoveryActions)
       .set({
         attemptCount: input.attempt,
+        fingerprint: input.fingerprint,
+        evidence: {
+          ...input.action.evidence,
+          sourceStatus: input.issue.status,
+          sourceStateFingerprint: input.fingerprint,
+        },
         wakePolicy: {
           type: "bounded_owner_disposition_repair",
           retryAgentId: agentId,
@@ -3726,7 +3745,7 @@ export function recoveryService(
           // An older scheduler must not rewind its ledger or resurrect a wait.
           eq(issueRecoveryActions.status, "active"),
           eq(issueRecoveryActions.ownerType, "agent"),
-          eq(issueRecoveryActions.fingerprint, input.fingerprint),
+          eq(issueRecoveryActions.fingerprint, input.action.fingerprint),
           sql`${issueRecoveryActions.attemptCount} <= ${input.attempt}`,
         ),
       );
@@ -3987,7 +4006,7 @@ export function recoveryService(
           ),
         );
         const outcome = await reconcileDispositionRepair(issue, latestRun, {
-          historicalAttemptCount: persistedAttempt,
+          historicalAttemptCount: action.ownerAgentId === issue.assigneeAgentId ? persistedAttempt : 0,
         });
         if (outcome === "queued") {
           result.requeued += 1;
@@ -4079,7 +4098,9 @@ export function recoveryService(
     await issuesSvc.addComment(
       input.issue.id,
       [
-        "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
+        input.terminalReason === "unchanged_source_state_exhausted"
+          ? `Paperclip stopped deliberate_wait_without_target after ${input.attemptCount} attempts without a valid waiting path.`
+          : "Paperclip could not continue disposition repair with the original owner.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
@@ -4316,8 +4337,7 @@ export function recoveryService(
         ? previousAttempt.attempt
         : 0;
     const persistedAttempt =
-      activeRepairAction?.kind === "deliberate_wait_without_target" &&
-      activeRepairAction.fingerprint === state.fingerprint
+      activeRepairAction && sameDispositionRepairSeries(activeRepairAction, current, state.fingerprint)
         ? activeRepairAction.attemptCount
         : 0;
     // Upgrade compatibility: pre-fingerprint continuation parks already spent
@@ -4331,7 +4351,7 @@ export function recoveryService(
     // A source run owns one successor slot. Concurrent checks must not advance
     // the counter again after another checker reserved that same successor.
     if (episode && persistedAttempt > episode.attempt) return "skipped";
-    const sameFingerprintAttempt = Math.max(
+    const seriesAttempt = Math.max(
       runAttempt,
       persistedAttempt,
       historicalAttempt,
@@ -4342,7 +4362,7 @@ export function recoveryService(
         issue: current,
         latestRun,
         fingerprint: state.fingerprint,
-        attemptCount: sameFingerprintAttempt,
+        attemptCount: seriesAttempt,
         terminalReason: !ownerInvokable
           ? "owner_not_invokable"
           : "owner_budget_blocked",
@@ -4350,24 +4370,24 @@ export function recoveryService(
       return escalated ? "escalated" : "skipped";
     }
 
-    if (sameFingerprintAttempt >= maxAttempts) {
+    if (seriesAttempt >= maxAttempts) {
       const escalated = await escalateDispositionRepair({
         issue: current,
         latestRun,
         fingerprint: state.fingerprint,
-        attemptCount: sameFingerprintAttempt,
+        attemptCount: seriesAttempt,
         terminalReason: "unchanged_source_state_exhausted",
         legacyEpisode: episode,
       });
       return escalated ? "escalated" : "skipped";
     }
 
-    const nextAttempt = sameFingerprintAttempt + 1;
+    const nextAttempt = seriesAttempt + 1;
     const action = await ensureDispositionRepairAction({
       issue: current,
       latestRun,
       fingerprint: state.fingerprint,
-      attemptCount: sameFingerprintAttempt,
+      attemptCount: seriesAttempt,
       legacyEpisode: episode,
     });
     const scheduled = await scheduleDispositionRepairAttempt({

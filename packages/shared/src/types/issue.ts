@@ -321,6 +321,15 @@ export interface IssueRelationIssueSummary {
   scheduledRetry?: IssueScheduledRetry | null;
 }
 
+/** A root is included only after every node on one formal path is readable. */
+export interface IssueVisibleBlockerSummary {
+  roots: Array<{
+    root: { id: string; identifier: string | null; title: string; status: string; assigneeAgentId: string | null; assigneeUserId: string | null };
+    direct: { id: string; identifier: string | null; title: string; status: string; assigneeAgentId: string | null; assigneeUserId: string | null };
+  }>;
+  complete: boolean;
+}
+
 export type IssueBlockerDiagnosticFlag =
   | "done_but_blocking"
   | "cancelled_blocker_in_set"
@@ -929,6 +938,9 @@ export type IssueSummary = Pick<
 };
 
 export interface Issue {
+  visibleBlockerSummary?: IssueVisibleBlockerSummary | null;
+  /** Null means the current wake-request state could not be read. */
+  wakeRequestSnapshot?: { pending: boolean; observedAt: string } | null;
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies and cannot seed the detail cache. */
@@ -1850,6 +1862,8 @@ export interface AskUserQuestionsInteraction extends IssueThreadInteractionBase 
   kind: "ask_user_questions";
   payload: AskUserQuestionsPayload;
   result?: AskUserQuestionsResult | null;
+  /** Card-only projection of a stored question that cannot be safely answered. */
+  recovery?: { reason: "missing_choice_options"; linkedRunPossible: boolean; canCancel?: boolean; cancelDeniedReason?: string | null };
 }
 
 export interface RequestConfirmationInteraction extends IssueThreadInteractionBase {

@@ -8849,7 +8849,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       attemptCount: 1,
       maxAttempts: 5,
     });
-    expect(action?.fingerprint).toMatch(/^disposition_repair:v1:/);
+    expect(action?.fingerprint).toMatch(/^disposition_repair:v2:/);
     expect(action?.wakePolicy).toMatchObject({
       type: "bounded_owner_disposition_repair",
       retryAgentId: agentId,
@@ -8957,6 +8957,35 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     });
   });
 
+  it("reconstructs a persisted v1 disposition fingerprint after upgrade", async () => {
+    const { issueId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "cancelled",
+      retryReason: "issue_continuation_needed",
+      runErrorCode: "issue_continuation_waiting_on_review",
+    });
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
+    const oldState = await collectDispositionRepairSourceState(db, { issue, fingerprintVersion: 1 });
+    const newState = await collectDispositionRepairSourceState(db, { issue });
+    expect(oldState.fingerprint).toMatch(/^disposition_repair:v1:/);
+    expect(newState.fingerprint).toMatch(/^disposition_repair:v2:/);
+    const stable = (value: any): string => Array.isArray(value)
+      ? `[${value.map(stable).join(",")}]`
+      : value && typeof value === "object"
+        ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(",")}}`
+        : JSON.stringify(value);
+    const oldPayload = {
+      source: { status: issue.status, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
+        executionPolicy: issue.executionPolicy, executionState: issue.executionState,
+        monitorNextCheckAt: issue.monitorNextCheckAt?.toISOString() ?? null },
+      blockers: [], children: [], interactions: [], approvals: [], workProducts: [],
+    };
+    expect(oldState.fingerprint).toBe(`disposition_repair:v1:${createHash("sha256").update(stable(oldPayload)).digest("hex")}`);
+    const changedIssue = { ...issue, executionPolicy: { ...issue.executionPolicy, testUpgradeChange: true } };
+    const changedOldState = await collectDispositionRepairSourceState(db, { issue: changedIssue, fingerprintVersion: 1 });
+    expect(changedOldState.fingerprint).not.toBe(oldState.fingerprint);
+  });
+
   it("reschedules an expired persisted disposition repair without duplicating the retry", async () => {
     const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",
@@ -8988,8 +9017,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         previousOwnerAgentId: agentId,
         returnOwnerAgentId: agentId,
         cause: "deliberate_wait_without_target",
-        fingerprint: sourceState.fingerprint,
-        evidence: { sourceStateFingerprint: sourceState.fingerprint },
+        fingerprint: "disposition_repair:v1:before-upgrade",
+        evidence: { sourceStateFingerprint: "disposition_repair:v1:before-upgrade" },
         nextAction: "Record a durable disposition.",
         wakePolicy: {
           type: "bounded_owner_disposition_repair",
@@ -9026,6 +9055,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         ),
     ]);
     expect(rescheduledAction).toMatchObject({
+      fingerprint: sourceState.fingerprint,
       status: "active",
       attemptCount: 2,
       maxAttempts: 5,
@@ -9132,7 +9162,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(scheduledActivities).toHaveLength(1);
   });
 
-  it("does not reset disposition repair for prose but does reset for durable source state", async () => {
+  it("keeps the disposition repair budget across metadata and non-waiting changes", async () => {
     const { companyId, agentId, runId, issueId } =
       await seedStrandedIssueFixture({
         status: "in_progress",
@@ -9145,6 +9175,21 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0]!);
+    const [child] = await db.insert(issues).values({
+      companyId, parentId: issueId, title: "Related work", status: "todo",
+    }).returning();
+    await db.insert(issueWorkProducts).values({
+      companyId, issueId, type: "report", provider: "test", externalId: "report",
+      title: "Recovery notes", status: "ready",
+    });
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId, kind: "request_confirmation", status: "accepted",
+      continuationPolicy: "wake_assignee_on_accept", createdByAgentId: agentId,
+      payload: {
+        version: 1, prompt: "Approve the plan?",
+        target: { type: "issue_document", issueId, key: "plan", revisionId: randomUUID() },
+      },
+    });
     const initial = await collectDispositionRepairSourceState(db, {
       issue: sourceIssue,
     });
@@ -9155,10 +9200,14 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       authorAgentId: agentId,
       body: "Parked summary: waiting for review, with no typed target.",
     });
-    const afterProse = await collectDispositionRepairSourceState(db, {
+    const updatedAt = new Date("2026-01-01T00:00:00Z");
+    await db.update(issueWorkProducts).set({ updatedAt }).where(eq(issueWorkProducts.issueId, issueId));
+    await db.update(issueThreadInteractions).set({ updatedAt }).where(eq(issueThreadInteractions.issueId, issueId));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, child!.id));
+    const afterMetadata = await collectDispositionRepairSourceState(db, {
       issue: sourceIssue,
     });
-    expect(afterProse.fingerprint).toBe(initial.fingerprint);
+    expect(afterMetadata.fingerprint).toBe(initial.fingerprint);
 
     await db
       .update(issues)
@@ -9169,10 +9218,25 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0]!);
-    const afterDurableChange = await collectDispositionRepairSourceState(db, {
+    const afterPolicyChange = await collectDispositionRepairSourceState(db, {
       issue: changedIssue,
     });
-    expect(afterDurableChange.fingerprint).not.toBe(initial.fingerprint);
+    expect(afterPolicyChange.fingerprint).toBe(initial.fingerprint);
+
+    // An open child becomes a real dependency during reconciliation.
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, child!.id));
+    const [action] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "deliberate_wait_without_target",
+      status: "active", ownerType: "agent", ownerAgentId: agentId,
+      cause: "deliberate_wait_without_target", fingerprint: initial.fingerprint,
+      nextAction: "Record a durable disposition.", attemptCount: 5, maxAttempts: 5,
+      timeoutAt: new Date(Date.now() - 60_000),
+    }).returning();
+    await db.update(issueThreadInteractions).set({ status: "answered" })
+      .where(eq(issueThreadInteractions.issueId, issueId));
+    const changed = await collectDispositionRepairSourceState(db, { issue: changedIssue });
+    expect(changed.hasDurableWaitingPath).toBe(false);
+    expect(changed.fingerprint).not.toBe(initial.fingerprint);
 
     await db
       .update(heartbeatRuns)
@@ -9189,16 +9253,16 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       })
       .where(eq(heartbeatRuns.id, runId));
     const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
-    expect(result.dispositionRepairRequeued).toBe(1);
-    expect(result.escalated).toBe(0);
-
-    const action = await selectRecoveryActionForIssue(companyId, issueId);
-    expect(action).toMatchObject({
-      fingerprint: afterDurableChange.fingerprint,
-      attemptCount: 1,
-      maxAttempts: 5,
-      status: "active",
+    expect(result.dispositionRepairRequeued).toBe(0);
+    expect(result.escalated).toBe(1);
+    expect(await selectRecoveryIssueById(issueId)).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
+    expect(await selectRecoveryActionForIssue(companyId, issueId)).toMatchObject({
+      id: action!.id, attemptCount: 5, ownerType: "board",
     });
+    expect(await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.action, "issue.disposition_repair_fingerprint_reset"),
+    ))).toHaveLength(0);
   });
 
   it("escalates exhausted source-owner repair to the board without a substitute wake", async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Issue } from "@paperclipai/shared";
-import { buildIssueTree, countDescendants, filterIssueDescendants } from "./issue-tree";
+import { buildIssueTree, countDescendants, filterIssueDescendants, summarizeIssueDescendants } from "./issue-tree";
 
 function makeIssue(id: string, parentId: string | null = null): Issue {
   return {
@@ -159,5 +159,21 @@ describe("filterIssueDescendants", () => {
       child,
       grandchild,
     ]).map((issue) => issue.id)).toEqual(["child", "grandchild"]);
+  });
+});
+
+describe("summarizeIssueDescendants", () => {
+  it("counts unique visible descendants by status and separates direct children", () => {
+    const child = { ...makeIssue("child", "root"), status: "blocked" as const };
+    const done = { ...makeIssue("done", "child"), status: "done" as const };
+    const cancelled = { ...makeIssue("cancelled", "root"), status: "cancelled" as const };
+    const backlog = { ...makeIssue("backlog", "child"), status: "backlog" as const };
+    expect(summarizeIssueDescendants("root", [child, done, cancelled, backlog, child, makeIssue("outside")])).toEqual({
+      total: 4, direct: 2, open: 2, blocked: 1, backlog: 1, done: 1, cancelled: 1,
+    });
+  });
+
+  it("returns zeroes for no descendants", () => {
+    expect(summarizeIssueDescendants("root", [])).toEqual({ total: 0, direct: 0, open: 0, blocked: 0, backlog: 0, done: 0, cancelled: 0 });
   });
 });

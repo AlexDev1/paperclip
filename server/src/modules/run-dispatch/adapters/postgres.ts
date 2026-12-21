@@ -483,6 +483,7 @@ export function createPostgresRunDispatchAdapter(
         issue,
         excludeRunId: input.runId,
         excludeWakeupRequestId: input.wakeupRequestId,
+        fingerprintVersion: expectedFingerprint?.startsWith("disposition_repair:v1:") ? 1 : 2,
       });
       let currentFingerprint = sourceState.fingerprint;
       let validSource = true;

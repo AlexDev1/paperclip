@@ -144,10 +144,11 @@ export async function collectDispositionRepairSourceState(
     issue: DispositionRepairIssue;
     excludeRunId?: string | null;
     excludeWakeupRequestId?: string | null;
+    fingerprintVersion?: 1 | 2;
   },
 ): Promise<DispositionRepairSourceState> {
   const issue = input.issue;
-  const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes] =
+  const [blockers, children, interactions, linkedApprovals, activeRuns, queuedWakes] =
     await Promise.all([
       db
         .select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
@@ -211,21 +212,6 @@ export async function collectDispositionRepairSourceState(
           ),
         ),
       db
-        .select({
-          id: issueWorkProducts.id,
-          type: issueWorkProducts.type,
-          status: issueWorkProducts.status,
-          reviewState: issueWorkProducts.reviewState,
-          updatedAt: issueWorkProducts.updatedAt,
-        })
-        .from(issueWorkProducts)
-        .where(
-          and(
-            eq(issueWorkProducts.companyId, issue.companyId),
-            eq(issueWorkProducts.issueId, issue.id),
-          ),
-        ),
-      db
         .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status })
         .from(heartbeatRuns)
         .where(
@@ -257,7 +243,7 @@ export async function collectDispositionRepairSourceState(
     hasPendingApproval: linkedApprovals.some((row) => row.status === "pending" || row.status === "revision_requested"),
   });
 
-  const durableState = {
+  const durableState = input.fingerprintVersion === 1 ? {
     source: {
       status: issue.status,
       assigneeAgentId: issue.assigneeAgentId,
@@ -268,20 +254,32 @@ export async function collectDispositionRepairSourceState(
     },
     blockers: blockers.sort((a, b) => a.id.localeCompare(b.id)),
     children: children.sort((a, b) => a.id.localeCompare(b.id)),
-    interactions: interactions
-      .map((row) => ({ ...row, updatedAt: row.updatedAt.toISOString() }))
+    interactions: interactions.map((row) => ({ ...row, updatedAt: row.updatedAt.toISOString() }))
       .sort((a, b) => a.id.localeCompare(b.id)),
-    approvals: linkedApprovals
-      .map((row) => ({ ...row, decidedAt: row.decidedAt?.toISOString() ?? null }))
+    approvals: linkedApprovals.map((row) => ({ ...row, decidedAt: row.decidedAt?.toISOString() ?? null }))
       .sort((a, b) => a.id.localeCompare(b.id)),
-    workProducts: workProducts
-      .map((row) => ({ ...row, updatedAt: row.updatedAt.toISOString() }))
+    workProducts: (await db.select({
+      id: issueWorkProducts.id, type: issueWorkProducts.type, status: issueWorkProducts.status,
+      reviewState: issueWorkProducts.reviewState, updatedAt: issueWorkProducts.updatedAt,
+    }).from(issueWorkProducts).where(and(
+      eq(issueWorkProducts.companyId, issue.companyId), eq(issueWorkProducts.issueId, issue.id),
+    ))).map((row) => ({ ...row, updatedAt: row.updatedAt.toISOString() }))
       .sort((a, b) => a.id.localeCompare(b.id)),
+  } : {
+    source: {
+      status: issue.status,
+      assigneeAgentId: issue.assigneeAgentId,
+      assigneeUserId: issue.assigneeUserId,
+      monitorNextCheckAt: issue.monitorNextCheckAt?.toISOString() ?? null,
+    },
+    blockers: blockers.map(({ id, status }) => ({ id, status })).sort((a, b) => a.id.localeCompare(b.id)),
+    interactions: interactions.map(({ id, status, kind }) => ({ id, status, kind })).sort((a, b) => a.id.localeCompare(b.id)),
+    approvals: linkedApprovals.map(({ id, status }) => ({ id, status })).sort((a, b) => a.id.localeCompare(b.id)),
   };
   const digest = createHash("sha256").update(stableJson(durableState)).digest("hex");
 
   return {
-    fingerprint: `disposition_repair:v1:${digest}`,
+    fingerprint: `disposition_repair:v${input.fingerprintVersion ?? 2}:${digest}`,
     dependencyIssueIds: [...new Set([...blockers.map((row) => row.id), ...children.map((row) => row.id)])],
     hasActiveExecutionPath: activeRuns.length > 0 || queuedWakes.length > 0,
     hasDurableWaitingPath: durablePathReason !== null,

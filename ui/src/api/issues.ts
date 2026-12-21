@@ -391,6 +391,7 @@ export const issuesApi = {
     api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
   deleteLabel: (id: string) => api.delete<IssueLabel>(`/labels/${id}`),
   getCore: (id: string, options?: RequestOptions) => api.get<Issue>(`/issues/${id}?view=core`, options),
+  blockerPaths: (id: string) => api.get<{ paths: Array<{ complete: boolean; nodes: Array<{ id: string; identifier: string | null; title: string; status: string; assigneeAgentId: string | null; assigneeUserId: string | null }> }> }>(`/issues/${id}/diagnostics/blocker-paths`, { fresh: true }),
   recentComments: (id: string, options?: RequestOptions) => api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options),
   get: (id: string, options?: RequestOptions) =>
     options
