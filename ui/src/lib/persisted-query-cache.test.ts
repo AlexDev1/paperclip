@@ -87,6 +87,25 @@ describe("persisted read cache", () => {
     expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], afterRecent)).toMatchObject({ denied: false, order: "after" });
     expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], old).order).toBe("beforeOrEqual");
   });
+  it("removes snapshot-only core on history refusal but preserves a core confirmed by its own read", async () => {
+    const first = setup(); seed(first.client);
+    first.handle.flush();
+    const snapshotOnly = setup(first.storage);
+    await snapshotOnly.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(snapshotOnly.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toBeUndefined();
+    expect(setup(first.storage).client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toBeUndefined();
+
+    const verifiedStorage = new MemoryStorage();
+    const verified = setup(verifiedStorage); seed(verified.client); verified.handle.flush();
+    const restored = setup(verifiedStorage);
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.detail("task-one"), "core"], staleTime: 0,
+      queryFn: async () => ({ id: "task-one", companyId: "company-one", title: "Confirmed" }) });
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toMatchObject({ title: "Confirmed" });
+    expect(setup(verifiedStorage).client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toMatchObject({ title: "Confirmed" });
+  });
   it("restores learned PR status and negative reads without invalidating their demand-driven freshness", () => {
     const first = setup(); seed(first.client);
     const key = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/241");
