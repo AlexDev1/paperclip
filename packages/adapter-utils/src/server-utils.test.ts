@@ -3328,6 +3328,111 @@ describe("renderPaperclipWakePrompt", () => {
     expect(JSON.parse(stringifyPaperclipWakePayload(payload)!)).toMatchObject({ dispositionRepair: payload.dispositionRepair });
   });
 
+  it("keeps the task disposition repair wake actionable when recovery waited without a target", () => {
+    const payload = {
+      reason: "issue_disposition_repair",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Continue task", status: "in_progress" },
+      recovery: {
+        cause: "deliberate_wait_without_target",
+        failureSummary: "The source run waited without a target.",
+        originalAssignee: { type: "agent", id: "dev-1", name: "Dev" },
+        attemptCount: 1,
+        maxAttempts: 5,
+        nextAction: "Retry the task",
+      },
+      dispositionRepair: {
+        attempt: 1,
+        maxAttempts: 5,
+        sourceRunId: "source-1",
+        instruction: "Record completion or a durable waiting path through the API.",
+      },
+    };
+
+    for (const resumedSession of [false, true]) {
+      const prompt = renderPaperclipWakePrompt(payload, { resumedSession });
+      expect(prompt).toContain("Task disposition repair:");
+      expect(prompt).toContain(payload.dispositionRepair.instruction);
+      expect(prompt).toContain("- source run: source-1");
+      expect(prompt).toContain("- attempt: 1/5");
+      expect(prompt).toContain("- reason: issue_disposition_repair");
+      expect(prompt).toContain("- recovery cause: deliberate_wait_without_target");
+      expect(prompt).toContain("- failure summary: The source run waited without a target.");
+      expect(prompt).toContain("- original assignee: Dev");
+      expect(prompt).toContain("- recovery attempt: 1/5");
+      expect(prompt).toContain("- next action: Retry the task");
+      expect(prompt).toContain("PAP-1 Continue task");
+      expect(prompt).not.toContain("your job is to RECOVER this task");
+      expect(prompt).not.toContain("Fallback preference order:");
+      expect(prompt).not.toContain("Do not produce the deliverable yourself");
+      expect(prompt).not.toContain("resolve call's `resolutionNote`");
+      expect(prompt).not.toContain("send back to Dev with a retry instruction");
+    }
+  });
+
+  it.each([
+    ["source only", { sourceRunId: "s" }],
+    ["attempt only", { attempt: 1 }],
+    ["blank instruction", { attempt: 1, instruction: "   " }],
+  ])("preserves the recovery contract for a partial disposition repair (%s)", (_name, repair) => {
+    const payload = {
+      reason: "issue_disposition_repair",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Continue task", status: "in_progress" },
+      recovery: {
+        cause: "deliberate_wait_without_target",
+        failureSummary: "The source run waited without a target.",
+        originalAssignee: { type: "agent", id: "dev-1", name: "Dev" },
+        attemptCount: 1,
+        maxAttempts: 5,
+        nextAction: "Retry the task",
+      },
+      dispositionRepair: repair,
+    };
+
+    for (const resumedSession of [false, true]) {
+      const prompt = renderPaperclipWakePrompt(payload, { resumedSession });
+      expect(prompt).toContain("Recovery contract: your job is to RECOVER this task");
+      expect(prompt).toContain("Fix the underlying problem (auth, config, adapter, budget…)");
+      expect(prompt).toContain("Fallback preference order:");
+      expect(prompt).toContain("resolve call's `resolutionNote`");
+      expect(prompt).toContain("send back to Dev with a retry instruction");
+      expect(prompt).toContain("- recovery cause: deliberate_wait_without_target");
+      expect(prompt).toContain("- failure summary: The source run waited without a target.");
+      expect(prompt).toContain("- original assignee: Dev");
+      expect(prompt).toContain("- recovery attempt: 1/5");
+      expect(prompt).toContain("- next action: Retry the task");
+      expect(prompt).toContain("PAP-1 Continue task");
+      expect(prompt).toContain("Task disposition repair:");
+      expect(prompt).toContain("- instruction: null");
+    }
+  });
+
+  it("limits the disposition repair exception to its exact wake shape", () => {
+    const base = {
+      issue: { id: "issue-1", status: "in_progress" },
+      recovery: { cause: "deliberate_wait_without_target", attemptCount: 1, maxAttempts: 5,
+        nextAction: "Retry", originalAssignee: { type: "agent", id: "dev-1" } },
+      dispositionRepair: { attempt: 1, maxAttempts: 5, sourceRunId: "source-1",
+        instruction: "Record a durable disposition." },
+    };
+    const cases = [
+      { name: "strict source scoped reason", payload: { ...base, reason: "source_scoped_recovery_action" }, shouldContinue: false },
+      { name: "missing repair", payload: { ...base, reason: "issue_disposition_repair", dispositionRepair: undefined }, shouldContinue: false },
+      { name: "empty repair", payload: { ...base, reason: "issue_disposition_repair", dispositionRepair: {} }, shouldContinue: false },
+      { name: "other recovery cause", payload: { ...base, reason: "issue_disposition_repair", recovery: { ...base.recovery, cause: "execution_recovery_budget_exhausted" } }, shouldContinue: false },
+      { name: "other reason", payload: { ...base, reason: "issue_recovery_action_restored" }, shouldContinue: false },
+      { name: "typed repair without recovery", payload: { reason: "issue_disposition_repair", issue: base.issue, dispositionRepair: base.dispositionRepair }, shouldContinue: true },
+    ];
+
+    for (const { name, payload, shouldContinue } of cases) {
+      const prompt = renderPaperclipWakePrompt(payload);
+      if (shouldContinue) {
+        expect(prompt, name).not.toContain("your job is to RECOVER this task");
+      } else {
+        expect(prompt, name).toContain("your job is to RECOVER this task");
+      }
+    }
+  });
+
   it("tells the agent what it can do when a child or blocker stalls on the board", () => {
     const payload = {
       reason: "issue_blocker_stalled",
