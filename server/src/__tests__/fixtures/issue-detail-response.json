@@ -163,6 +163,34 @@
       "activeRecoveryAction": null
     }
   ],
+  "visibleBlockerSummary": {
+    "roots": [
+      {
+        "direct": {
+          "id": "<id:7>",
+          "identifier": null,
+          "title": "Detail blocker",
+          "status": "todo",
+          "assigneeAgentId": null,
+          "assigneeUserId": null
+        },
+        "root": {
+          "id": "<id:7>",
+          "identifier": null,
+          "title": "Detail blocker",
+          "status": "todo",
+          "assigneeAgentId": null,
+          "assigneeUserId": null
+        }
+      }
+    ],
+    "complete": true
+  },
+  "wakeRequestSnapshot": {
+    "pending": false,
+    "observedAt": "<time>",
+    "wakePermitted": false
+  },
   "blocks": [],
   "relatedWork": {
     "outbound": [],

@@ -8792,12 +8792,13 @@ export function issueRoutes(
     issue: T,
     time: <R>(phase: "documents" | "work_products", read: () => Promise<R>) => Promise<R> = (_phase, read) => read(),
   ) {
+    const blockerSummary = readVisibleBlockerSummary(req, issue);
     const [documentPayload, workProducts, channelPath, visibleBlockerSummary, wakeRequestSnapshot] = await Promise.all([
       time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
       time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       resolveVisibleChannelPathForIssue(req, issue),
-      readVisibleBlockerSummary(req, issue),
-      readWakeRequestSnapshot(req, issue),
+      blockerSummary,
+      readWakeRequestSnapshot(req, issue, blockerSummary),
     ]);
     return {
       ...stripIssueClaimTokenHash(issue),
@@ -10487,7 +10488,11 @@ export function issueRoutes(
     }
   }
 
-  async function readWakeRequestSnapshot(req: Request, issue: Pick<BlockerPathIssue, "id" | "companyId" | "status" | "assigneeAgentId"> & { projectId: string | null }) {
+  async function readWakeRequestSnapshot(
+    req: Request,
+    issue: Pick<BlockerPathIssue, "id" | "companyId" | "status" | "assigneeAgentId"> & { projectId: string | null },
+    blockerSummary: ReturnType<typeof readVisibleBlockerSummary>,
+  ) {
     if (issue.status === "done" || issue.status === "cancelled") return null;
     try {
       const pending = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -10502,6 +10507,10 @@ export function issueRoutes(
       )).limit(1);
       let wakePermitted = false;
       if (req.actor.type === "board" && issue.assigneeAgentId && pending.length === 0 && ["todo", "in_progress"].includes(issue.status)) {
+        const summary = await blockerSummary;
+        if (!summary?.complete || summary.roots.length > 0) {
+          return { pending: false, observedAt: new Date().toISOString(), wakePermitted: false };
+        }
         const [current, agent, activeRuns, interactions, approvalsForIssue, pause, blocker, readiness, budget, permission] = await Promise.all([
           svc.getById(issue.id), agentsSvc.getById(issue.assigneeAgentId),
           db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
@@ -10736,6 +10745,7 @@ export function issueRoutes(
       res.json(core);
       return;
     }
+    const blockerSummary = readVisibleBlockerSummary(req, issue);
     const inboxArchiveFieldsPromise =
       req.actor.type === "board" && req.actor.userId
         ? timing.time("inbox", () => svc.getActiveInboxArchiveFields(issue, req.actor.userId!))
@@ -10788,8 +10798,8 @@ export function issueRoutes(
         : Promise.resolve(null)),
       timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
-      readVisibleBlockerSummary(req, issue),
-      readWakeRequestSnapshot(req, issue),
+      blockerSummary,
+      readWakeRequestSnapshot(req, issue, blockerSummary),
     ]);
     const [recoveryActionsByRelationIssue, revalidatedActiveRecoveryAction, mentionedProjects, stalledDependencies] = await Promise.all([
       timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),
