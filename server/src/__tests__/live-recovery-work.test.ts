@@ -754,6 +754,7 @@ describe("residual recovery production matrix", () => {
     await quiet();
   });
   it("retains the actual cleanup claim deadline after shutdown expiry and honors a moved expiry", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const initial = Date.now() + 1500, f = await shutdownSource(false, initial);
     await start();
     expect(deadlines.get("legacy-shutdown-settlement")!()).toBe(initial);
