@@ -10511,13 +10511,18 @@ export function issueRoutes(
         if (!summary?.complete || summary.roots.length > 0) {
           return { pending: false, observedAt: new Date().toISOString(), wakePermitted: false };
         }
-        const [current, agent, activeRuns, interactions, approvalsForIssue, pause, blocker, readiness, budget, permission] = await Promise.all([
-          svc.getById(issue.id), agentsSvc.getById(issue.assigneeAgentId),
+        const [activeRuns, interactions] = await Promise.all([
           db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
             inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
             or(eq(heartbeatRuns.nativeIssueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`))).limit(1),
           db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
             eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.status, "pending"))).limit(1),
+        ]);
+        if (activeRuns.length || interactions.length) {
+          return { pending: false, observedAt: new Date().toISOString(), wakePermitted: false };
+        }
+        const [current, agent, approvalsForIssue, pause, blocker, readiness, budget, permission] = await Promise.all([
+          svc.getById(issue.id), agentsSvc.getById(issue.assigneeAgentId),
           issueApprovalsSvc.listApprovalsForIssue(issue.id), treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id),
           getExecutionBlocker(db, issue.companyId, issue.id), svc.listDependencyReadiness(issue.companyId, [issue.id]),
           budgetService(db).getInvocationBlock(issue.companyId, issue.assigneeAgentId, { issueId: issue.id, projectId: issue.projectId }),
@@ -10531,7 +10536,7 @@ export function issueRoutes(
           !parseObject(current.executionPolicy).monitor && !parseObject(current.executionState).monitor &&
           !!agent && !["paused", "terminated", "pending_approval"].includes(agent.status) &&
           parseObject(parseObject(agent.runtimeConfig).heartbeat).wakeOnDemand !== false &&
-          !activeRuns.length && !interactions.length && !approvalsForIssue.some(row => ACTIVE_REVIEW_APPROVAL_STATUSES.has(row.status)) &&
+          !approvalsForIssue.some(row => ACTIVE_REVIEW_APPROVAL_STATUSES.has(row.status)) &&
           !pause && !blocker && !budget && readiness.get(issue.id)?.isDependencyReady === true && permission.allowed && mutation?.allowed === true;
       }
       return { pending: pending.length > 0, observedAt: new Date().toISOString(), wakePermitted };
