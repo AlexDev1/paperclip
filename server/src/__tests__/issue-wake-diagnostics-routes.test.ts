@@ -210,6 +210,20 @@ describeEmbeddedPostgres("issue wake diagnostics route", () => {
     await tempDb?.cleanup();
   });
 
+  it("refuses a diagnostic wake from an agent or a different company", async () => {
+    const company = await seedCompany(db);
+    const other = await seedCompany(db, "Other company");
+    const agent = await seedAgent(db, company.id);
+    const issue = await seedIssue(db, { companyId: company.id, title: "Private task", assigneeAgentId: agent.id });
+    const runId = randomUUID();
+    expect((await request(createApp(db, agentActor(company, agent, runId)))
+      .post(`/api/issues/${issue.id}/diagnostics/wake`).send({})).status).toBe(403);
+    expect((await request(createApp(db, { ...boardActor(other), source: "session", isInstanceAdmin: false, userId: "other-user" }))
+      .post(`/api/issues/${issue.id}/diagnostics/wake`).send({})).status).toBe(404);
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+  });
+
   it("returns formal blocker paths and marks cycles incomplete", async () => {
     const company = await seedCompany(db);
     const root = await seedIssue(db, { companyId: company.id, title: "Target", status: "blocked" });

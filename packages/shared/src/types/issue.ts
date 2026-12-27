@@ -940,7 +940,7 @@ export type IssueSummary = Pick<
 export interface Issue {
   visibleBlockerSummary?: IssueVisibleBlockerSummary | null;
   /** Null means the current wake-request state could not be read. */
-  wakeRequestSnapshot?: { pending: boolean; observedAt: string } | null;
+  wakeRequestSnapshot?: { pending: boolean; observedAt: string; wakePermitted?: boolean } | null;
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies and cannot seed the detail cache. */

@@ -119,6 +119,7 @@ import {
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  approvals,
   caseHandoffs,
   cases,
   agentWakeupRequests,
@@ -133,6 +134,8 @@ import {
   heartbeatRuns,
   instanceSettings as instanceSettingsTable,
   issueComments,
+  issueApprovals,
+  issueThreadInteractions,
   issueRecoveryActions,
   issueRelations,
   issues,
@@ -222,7 +225,7 @@ import type { HeartbeatRetryDependencies } from "./retries.js";
 import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./recovery.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
-import type { issueTreeControlService } from "../issue-tree-control.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
 import type { budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
@@ -3851,6 +3854,51 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               finishedAt: new Date(),
             });
             return { kind: "skipped" as const };
+          }
+
+          if (opts.diagnosticIssueWake) {
+            if (!opts.manualUserWake || opts.requestedByActorType !== "user" || !opts.requestedByActorId ||
+                issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
+                !["todo", "in_progress"].includes(issue.status) || issue.monitorNextCheckAt) {
+              throw conflict("The task is no longer eligible for a diagnostic wake.");
+            }
+            const [activeRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId),
+              inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+              or(eq(heartbeatRuns.id, issue.executionRunId ?? "00000000-0000-0000-0000-000000000000"),
+                eq(heartbeatRuns.id, issue.checkoutRunId ?? "00000000-0000-0000-0000-000000000000"),
+                eq(heartbeatRuns.nativeIssueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+            )).limit(1);
+            const [pendingWake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId),
+              inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+              or(sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                sql`${agentWakeupRequests.payload}->>'taskId' = ${issue.id}`,
+                sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId' = ${issue.id}`,
+                sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId' = ${issue.id}`),
+            )).limit(1);
+            const [pendingInteraction] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              eq(issueThreadInteractions.status, "pending"),
+            )).limit(1);
+            const [currentAgent] = await tx.select({ status: agents.status }).from(agents).where(and(
+              eq(agents.companyId, issue.companyId), eq(agents.id, agentId),
+            )).limit(1);
+            const [pendingApproval] = await tx.select({ id: approvals.id }).from(issueApprovals)
+              .innerJoin(approvals, and(eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, issue.companyId)))
+              .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id),
+                inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
+            const [policy] = await tx.select({ executionPolicy: issues.executionPolicy, executionState: issues.executionState })
+              .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).limit(1);
+            const readiness = (await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id], tx)).get(issue.id);
+            const paused = await issueTreeControlService(tx as unknown as Db).getActivePauseHoldGate(issue.companyId, issue.id);
+            const executionBlocker = await getExecutionBlocker(tx as unknown as Db, issue.companyId, issue.id);
+            if (activeRun || pendingWake || pendingInteraction || pendingApproval || !currentAgent ||
+                ["paused", "terminated", "pending_approval"].includes(currentAgent.status) ||
+                issue.monitorWakeRequestedAt || parseObject(policy?.executionPolicy).monitor ||
+                parseObject(policy?.executionState).monitor || !readiness?.isDependencyReady || paused || executionBlocker) {
+              throw conflict("The task has work in progress, is blocked or is waiting for a response.");
+            }
           }
 
           // Completion can settle the conversation while admission is outside

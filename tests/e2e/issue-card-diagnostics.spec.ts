@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, type APIResponse } from "@playwright/test";
 import { closeRegisteredClients, createDb } from "../../packages/db/src/client.js";
-import { heartbeatRuns, issues, issueThreadInteractions } from "../../packages/db/src/schema/index.js";
+import { agents, heartbeatRuns, issues, issueThreadInteractions } from "../../packages/db/src/schema/index.js";
 
 const { eq } = createRequire(new URL("../../packages/db/package.json", import.meta.url))("drizzle-orm");
 
@@ -22,6 +22,37 @@ async function inTestDatabase<T>(operation: (db: ReturnType<typeof createDb>) =>
   try { return await operation(createDb(connectionString)); }
   finally { await closeRegisteredClients(connectionString); }
 }
+
+test("diagnostic Wake shows the server refusal", async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const company = await json(await request.post("/api/companies", { data: { name: `Wake diagnostics ${randomUUID()}` } }));
+  const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
+    name: "Wake agent", role: "engineer", adapterType: "process",
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+  } }));
+  const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title: "Wake task", status: "todo" } }));
+  await inTestDatabase(async db => {
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agent.id));
+    await db.update(issues).set({ assigneeAgentId: agent.id }).where(eq(issues.id, issue.id));
+  });
+  await page.route("**/api/workspace-preferences/me", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ json: { ...await response.json(), coordinatorWorkspaceEnabled: true } });
+  });
+  await page.route("**/api/issues/*/diagnostics/wake", route => route.fulfill({
+    status: 409, json: { error: "The task is no longer eligible for a diagnostic wake." },
+  }));
+  await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+  await page.getByRole("button", { name: "Wake", exact: true }).click();
+  await expect(page.getByText("Wake was not queued")).toBeVisible();
+  await expect(page.getByText("The task is no longer eligible for a diagnostic wake.")).toBeVisible();
+  await page.unroute("**/api/issues/*/diagnostics/wake");
+  const response = page.waitForResponse(result => result.url().endsWith("/diagnostics/wake") && result.request().method() === "POST");
+  await page.getByRole("button", { name: "Wake", exact: true }).click();
+  const admitted = await response;
+  expect(admitted.status(), await admitted.text()).toBe(202);
+  await expect(page.getByText("Wake requested")).toBeVisible();
+});
 
 test("blocker summary stays current across direct, list, keyboard, themes and mobile", async ({ browser, page, request }, info) => {
   test.setTimeout(120_000);

@@ -8783,6 +8783,7 @@ export function issueRoutes(
       identifier: string | null;
       title: string;
       status: string;
+      projectId: string | null;
       assigneeAgentId: string | null;
       assigneeUserId: string | null;
     },
@@ -8796,7 +8797,7 @@ export function issueRoutes(
       time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       resolveVisibleChannelPathForIssue(req, issue),
       readVisibleBlockerSummary(req, issue),
-      readWakeRequestSnapshot(issue),
+      readWakeRequestSnapshot(req, issue),
     ]);
     return {
       ...stripIssueClaimTokenHash(issue),
@@ -10486,7 +10487,7 @@ export function issueRoutes(
     }
   }
 
-  async function readWakeRequestSnapshot(issue: Pick<BlockerPathIssue, "id" | "companyId" | "status">) {
+  async function readWakeRequestSnapshot(req: Request, issue: Pick<BlockerPathIssue, "id" | "companyId" | "status" | "assigneeAgentId"> & { projectId: string | null }) {
     if (issue.status === "done" || issue.status === "cancelled") return null;
     try {
       const pending = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -10499,12 +10500,64 @@ export function issueRoutes(
           sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId' = ${issue.id}`,
         ),
       )).limit(1);
-      return { pending: pending.length > 0, observedAt: new Date().toISOString() };
+      let wakePermitted = false;
+      if (req.actor.type === "board" && issue.assigneeAgentId && pending.length === 0 && ["todo", "in_progress"].includes(issue.status)) {
+        const [current, agent, activeRuns, interactions, approvalsForIssue, pause, blocker, readiness, budget, permission] = await Promise.all([
+          svc.getById(issue.id), agentsSvc.getById(issue.assigneeAgentId),
+          db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+            inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+            or(eq(heartbeatRuns.nativeIssueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`))).limit(1),
+          db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+            eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.status, "pending"))).limit(1),
+          issueApprovalsSvc.listApprovalsForIssue(issue.id), treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id),
+          getExecutionBlocker(db, issue.companyId, issue.id), svc.listDependencyReadiness(issue.companyId, [issue.id]),
+          budgetService(db).getInvocationBlock(issue.companyId, issue.assigneeAgentId, { issueId: issue.id, projectId: issue.projectId }),
+          access.decide({ actor: req.actor, action: "agent:wake", resource: {
+            type: "agent", companyId: issue.companyId, agentId: issue.assigneeAgentId,
+          } }),
+        ]);
+        const mutation = current ? await decideIssueAccess(req, current, "issue:mutate") : null;
+        wakePermitted = !!current && current.assigneeAgentId === issue.assigneeAgentId && !current.assigneeUserId &&
+          ["todo", "in_progress"].includes(current.status) && !current.monitorNextCheckAt && !current.monitorWakeRequestedAt &&
+          !parseObject(current.executionPolicy).monitor && !parseObject(current.executionState).monitor &&
+          !!agent && !["paused", "terminated", "pending_approval"].includes(agent.status) &&
+          parseObject(parseObject(agent.runtimeConfig).heartbeat).wakeOnDemand !== false &&
+          !activeRuns.length && !interactions.length && !approvalsForIssue.some(row => ACTIVE_REVIEW_APPROVAL_STATUSES.has(row.status)) &&
+          !pause && !blocker && !budget && readiness.get(issue.id)?.isDependencyReady === true && permission.allowed && mutation?.allowed === true;
+      }
+      return { pending: pending.length > 0, observedAt: new Date().toISOString(), wakePermitted };
     } catch (err) {
       logger.warn({ err, issueId: issue.id }, "wake request snapshot unavailable");
       return null;
     }
   }
+
+  router.post("/issues/:id/diagnostics/wake", async (req, res) => {
+    assertBoard(req);
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const mutation = await decideIssueAccess(req, issue, "issue:mutate");
+    if (!mutation.allowed) throw forbidden(mutation.explanation, authorizationDeniedDetails(mutation));
+    if (!issue.assigneeAgentId) throw conflict("The task has no assigned agent.");
+    const permission = await access.decide({ actor: req.actor, action: "agent:wake", resource: {
+      type: "agent", companyId: issue.companyId, agentId: issue.assigneeAgentId,
+    } });
+    if (!permission.allowed) throw forbidden(permission.explanation, authorizationDeniedDetails(permission));
+    const actor = getActorInfo(req);
+    let skipReason: string | null = null;
+    const run = await heartbeat.wakeup(issue.assigneeAgentId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_diagnostic_wake",
+      requestedByActorType: "user", requestedByActorId: actor.actorId, manualUserWake: true,
+      allowRunCoalescing: false, diagnosticIssueWake: true,
+      payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, source: "issue.diagnostic_wake" },
+      onSkip: reason => { skipReason = reason; },
+    });
+    if (!run) throw conflict(skipReason ? `Wake was not queued: ${skipReason}` : "Wake was not queued; refresh the task and try again.");
+    await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+      agentId: issue.assigneeAgentId, runId: run.id, action: "heartbeat.invoked", entityType: "issue",
+      entityId: issue.id, details: { agentId: issue.assigneeAgentId, source: "issue.diagnostic_wake" } });
+    res.status(202).json({ runId: run.id });
+  });
 
   router.get("/issues/:id/diagnostics/blocker-paths", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
@@ -10736,7 +10789,7 @@ export function issueRoutes(
       timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
       readVisibleBlockerSummary(req, issue),
-      readWakeRequestSnapshot(issue),
+      readWakeRequestSnapshot(req, issue),
     ]);
     const [recoveryActionsByRelationIssue, revalidatedActiveRecoveryAction, mentionedProjects, stalledDependencies] = await Promise.all([
       timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),

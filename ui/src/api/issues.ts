@@ -538,6 +538,8 @@ export const issuesApi = {
     ),
   checkMonitorNow: (id: string) =>
     api.post<{ ok: true }>(`/issues/${id}/monitor/check-now`, {}),
+  diagnosticWake: (id: string) =>
+    api.post<{ runId: string }>(`/issues/${id}/diagnostics/wake`, {}),
   retryScheduledRetryNow: (id: string) =>
     api.post<IssueRetryNowResponse>(
       `/issues/${id}/scheduled-retry/retry-now`,

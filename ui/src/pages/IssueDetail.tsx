@@ -5176,6 +5176,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ],
   );
 
+  const diagnosticWake = useMutation({
+    mutationFn: () => issuesApi.diagnosticWake(issueId!),
+    onSuccess: () => pushToast({ title: "Wake requested", body: "The request was queued; the agent may not have started yet.", tone: "success" }),
+    onError: (error) => pushToast({ title: "Wake was not queued", body: error instanceof Error ? error.message : "Refresh the task and try again.", tone: "error" }),
+    onSettled: () => { invalidateIssueDetail(); invalidateIssueRunState(); invalidateIssueCollections(); },
+  });
+
   const cancelIssueMonitor = useMutation({
     mutationKey: ["cancel-issue-monitor", issueId],
     mutationFn: async () => {
@@ -8438,6 +8445,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       {issue.status !== "done" && issue.status !== "cancelled" ? (
         <IssueRunSummary runs={liveRunCount > 0 ? liveRunSummary.runs : resolvedHasActiveRun ? activeRunSummary.runs : []} wakePending={issue.wakeRequestSnapshot?.pending === true && !!issue.assigneeAgentId && !!agentMap.get(issue.assigneeAgentId) && agentMap.get(issue.assigneeAgentId)?.status !== "paused" && !activePauseHold && issue.status !== "blocked" && !issue.executionBlocker && !hasPendingInteraction && !hasVisibleMonitorSurface(issue) && !issue.visibleBlockerSummary?.roots.length && issue.visibleBlockerSummary?.complete === true && liveRunsKnown && !liveRunsFailed && (!(issue.executionRunId || issue.status === "in_progress") || (activeRunKnown && !activeRunFailed)) && issue.scheduledRetry?.status !== "scheduled_retry"} />
       ) : null}
+      {issue.wakeRequestSnapshot?.wakePermitted === true && !hasLiveRuns && liveRunsKnown && !liveRunsFailed &&
+        (!(issue.executionRunId || issue.status === "in_progress") || (activeRunKnown && !activeRunFailed && !resolvedHasActiveRun)) &&
+        !!treeControlState && !treeControlStateError && !activePauseHold && !interactionsLoading && !interactionsError &&
+        !hasPendingInteraction && !hasVisibleMonitorSurface(issue) && issue.visibleBlockerSummary?.complete === true &&
+        issue.visibleBlockerSummary.roots.length === 0 && issue.scheduledRetry?.status !== "scheduled_retry" ? (
+          <p className="my-2 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+            No run or wake request · {issue.assigneeAgentId ? agentMap.get(issue.assigneeAgentId)?.name ?? "Agent" : "Agent"} is available
+            <Button size="sm" variant="outline" disabled={diagnosticWake.isPending} onClick={() => diagnosticWake.mutate()}>Wake</Button>
+          </p>
+        ) : null}
       {interactions.some(item => item.kind === "ask_user_questions" && item.status === "pending" && item.recovery) ? (
         <p className="my-2 text-sm text-muted-foreground">A question needs recovery. Open the question in the conversation for details.</p>
       ) : null}
