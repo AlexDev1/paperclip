@@ -464,3 +464,28 @@ export function healthRoutes(
 
   return router;
 }
+
+/** Minimal readiness projection for a narrowly exposed browser ingress. */
+export function browserHealthRoutes(opts: { deploymentMode: DeploymentMode }) {
+  const router = Router();
+
+  router.all("/health", (req, res) => {
+    if (
+      req.method !== "GET" ||
+      Object.keys(req.query).length > 0 ||
+      req.header("authorization") ||
+      Object.keys(req.headers).some((name) => name.toLowerCase().startsWith("x-paperclip-"))
+    ) {
+      res.status(403).json({ error: "Browser health request is not allowed" });
+      return;
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      status: getStartupRecoveryState().phase === "ready" ? "ok" : "starting",
+      deploymentMode: opts.deploymentMode,
+    });
+  });
+
+  return router;
+}

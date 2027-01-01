@@ -231,6 +231,7 @@ import { emitArtifactCreatedAfterCommit } from "../services/product-telemetry.js
 import { isUniqueViolation } from "../db-errors.js";
 import type { StorageService } from "../storage/types.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
+import { browserIssueMutationGuard } from "../middleware/browser-issue-contract.js";
 import * as serviceIndex from "../services/index.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -15828,7 +15829,8 @@ export function issueRoutes(
   }
 
   router.patch(
-    "/issues/:id",
+    ["/issues/:id", "/browser/issues/:id"],
+    browserIssueMutationGuard(),
     (req, _res, next) => {
       if (req.body?.expectedStatusVersion !== undefined && (
         req.body.status !== "todo" ||
@@ -15849,6 +15851,7 @@ export function issueRoutes(
         throw unprocessable("expectedExecutionPolicy requires a policy-only update");
       }
       const id = req.params.id as string;
+      const browserIssueMutation = res.locals.browserIssueMutation === true;
       const existing = await getAccessibleResource(
         req,
         res,
@@ -16301,6 +16304,7 @@ export function issueRoutes(
       const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
         Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
       const effectiveMoveToTodoRequested =
+        !browserIssueMutation &&
         !assigneeSelfCommentOnTerminal &&
         !claudeCodeBlocksCommentWake &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
@@ -16496,7 +16500,7 @@ export function issueRoutes(
         req.body.executionPolicy !== undefined && monitorChanged,
       );
 
-      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
+      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = browserIssueMutation || expectedStatusVersion !== undefined
         ? { patch: {} }
         : applyIssueExecutionPolicyTransition({
         issue: existing,
@@ -17182,7 +17186,7 @@ export function issueRoutes(
       // issue stays terminal and the reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
+      if (!browserIssueMutation && closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -17288,10 +17292,11 @@ export function issueRoutes(
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
+                  ...(browserIssueMutation ? { browserSave: true } : {}),
                 },
                 tx,
               );
-              if (actor.actorType === "user" && updated.assigneeAgentId && !["backlog", "done", "cancelled"].includes(updated.status)) await enqueueFastResponse(tx as unknown as Db, {
+              if (!browserIssueMutation && actor.actorType === "user" && updated.assigneeAgentId && !["backlog", "done", "cancelled"].includes(updated.status)) await enqueueFastResponse(tx as unknown as Db, {
                 companyId: updated.companyId, issueId: updated.id, agentId: updated.assigneeAgentId, responsibleUserId: actor.actorId,
                 sourceCommentId: transactionalComment.id, sourceKey: `comment:${transactionalComment.id}`, acceptedAt: new Date(transactionalComment.createdAt),
               });
@@ -17929,10 +17934,11 @@ export function issueRoutes(
             clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
             mirrorToSlack: actor.actorType === "user",
             sourceTrust: await sourceTrustForActorWrite(issue, actor),
+            ...(browserIssueMutation ? { browserSave: true } : {}),
           },
           tx as unknown as Db,
         );
-          if (actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)) await enqueueFastResponse(tx as unknown as Db, {
+          if (!browserIssueMutation && actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)) await enqueueFastResponse(tx as unknown as Db, {
             companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId, responsibleUserId: actor.actorId,
             sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt),
           });
@@ -17943,7 +17949,7 @@ export function issueRoutes(
           : await addCommentAndReceipt(db);
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
-        goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);
+        goalCommentSteered = browserIssueMutation ? false : await steerAutomaticGoalComment(issue, actor, comment);
         const commentReferenceSummaryAfter =
           await issueReferencesSvc.listIssueReferenceSummary(issue.id);
         const commentReferenceDiff =
@@ -18020,12 +18026,16 @@ export function issueRoutes(
           },
         });
 
-        const expiredInteractions = await issueThreadInteractionService(
-          db,
-        ).expireRequestConfirmationsSupersededByComment(issue, comment, {
-          agentId: actor.agentId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-        });
+        const expiredInteractions = browserIssueMutation
+          ? []
+          : await issueThreadInteractionService(db).expireRequestConfirmationsSupersededByComment(
+              issue,
+              comment,
+              {
+                agentId: actor.agentId,
+                userId: actor.actorType === "user" ? actor.actorId : null,
+              },
+            );
         await logExpiredRequestConfirmations({
           issue,
           interactions: expiredInteractions,
@@ -18279,6 +18289,7 @@ export function issueRoutes(
             });
 
           if (
+            !browserIssueMutation &&
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
@@ -18535,7 +18546,7 @@ export function issueRoutes(
         }
       })();
 
-      await queueTaskWatchdogEvaluation(issue, actor.runId);
+      if (!browserIssueMutation) await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
@@ -20946,11 +20957,13 @@ export function issueRoutes(
   }
 
   router.post(
-    "/issues/:id/comments",
+    ["/issues/:id/comments", "/browser/issues/:id/comments"],
+    browserIssueMutationGuard(),
     // A /swarm request without a request text gets the route's documented refusal, not a validation error.
     (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentSchema)(req, res, next),
     async (req, res) => {
       const id = req.params.id as string;
+      const browserIssueMutation = res.locals.browserIssueMutation === true;
       const issue = await getAccessibleResource(
         req,
         res,
@@ -21014,6 +21027,7 @@ export function issueRoutes(
           ));
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            ...(browserIssueMutation ? { browserSave: true } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
               ? { schemaBlocks: validatedCommentSchemaBlocks }
@@ -21024,13 +21038,13 @@ export function issueRoutes(
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
             details: { commentId: saved.id, identifier: issue.identifier },
           }, publications);
-          if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
+          if (!browserIssueMutation && !existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
         await issueReferencesSvc.syncComment(comment.id);
-        await deliverConversationComments(db, issue, heartbeat.wakeup);
+        if (!browserIssueMutation) await deliverConversationComments(db, issue, heartbeat.wakeup);
         res.status(201).json(comment);
         return;
       }
@@ -21076,6 +21090,7 @@ export function issueRoutes(
           const receipt = await svc.addComment(issue.id, req.body.body, { userId: req.actor.userId }, {
             clientRequestId: req.body.clientRequestId, attachmentIds: req.body.attachmentIds,
             authorType: "user",
+            ...(browserIssueMutation ? { browserSave: true } : {}),
           });
           const userId = req.actor.userId;
           await completeIssueCommentReceipt(db, issueReferencesSvc, {
@@ -21190,6 +21205,7 @@ export function issueRoutes(
         });
       const claudeCodeBlocksCommentWake = isBlocked && Boolean(await readTaskClaudeCodeRetryBlock(db, issue));
       const effectiveMoveToTodoRequested =
+        !browserIssueMutation &&
         !assigneeSelfCommentOnTerminal &&
         !claudeCodeBlocksCommentWake &&
         !(isBlocked && (await getExecutionBlocker(db, issue.companyId, issue.id))?.workspaceRepairRequired) &&
@@ -21240,7 +21256,7 @@ export function issueRoutes(
       // reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace) {
+      if (!browserIssueMutation && closedExecutionWorkspace) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -21395,6 +21411,7 @@ export function issueRoutes(
         currentIssue.executionPolicy ?? null,
       );
       const shouldAutoApproveReviewComment =
+        !browserIssueMutation &&
         currentIssue.status === "in_review" &&
         currentExecutionState?.status === "pending" &&
         actorMatchesExecutionParticipant(
@@ -21463,6 +21480,7 @@ export function issueRoutes(
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
           mirrorToSlack: actor.actorType === "user",
           sourceTrust,
+          ...(browserIssueMutation ? { browserSave: true } : {}),
         };
         let txResult: {
           comment: Awaited<ReturnType<typeof svc.addComment>>;
@@ -21590,6 +21608,7 @@ export function issueRoutes(
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
+          ...(browserIssueMutation ? { browserSave: true } : {}),
         };
         const add = (dbOrTx: Db = db) =>
           svc.addComment(
@@ -21604,7 +21623,7 @@ export function issueRoutes(
             commentOptions,
             dbOrTx,
           );
-        const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
+        const needsFastResponse = !browserIssueMutation && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
         comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
           const saved = await add(tx as unknown as Db);
           // The swarm request commits with its comment or not at all.
@@ -21622,7 +21641,7 @@ export function issueRoutes(
         }) : await add();
       }
 
-      if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
+      if (!browserIssueMutation && !fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
         await db.transaction(tx => enqueueFastResponse(tx as unknown as Db, { companyId: currentIssue.companyId, issueId: currentIssue.id, agentId: currentIssue.assigneeAgentId,
           responsibleUserId: actor.actorId, sourceCommentId: comment.id, sourceKey: `comment:${comment.id}`, acceptedAt: new Date(comment.createdAt) }))
           .catch(() => logger.warn({ issueId: currentIssue.id }, "fast response admission unavailable"));
@@ -21692,7 +21711,7 @@ export function issueRoutes(
       });
       else await issueReferencesSvc.syncComment(comment.id);
       await externalObjectsSvc.syncCommentSafely(comment.id);
-      const goalCommentSteered = await steerAutomaticGoalComment(currentIssue, actor, comment);
+      const goalCommentSteered = browserIssueMutation ? false : await steerAutomaticGoalComment(currentIssue, actor, comment);
 
       if (actor.runId) {
         await heartbeat
@@ -21715,12 +21734,16 @@ export function issueRoutes(
         await logActivity(db, buildCommentActivity(commentReferenceDiff));
       }
 
-      const expiredInteractions = await issueThreadInteractionService(
-        db,
-      ).expireRequestConfirmationsSupersededByComment(currentIssue, comment, {
-        agentId: actor.agentId,
-        userId: actor.actorType === "user" ? actor.actorId : null,
-      });
+      const expiredInteractions = browserIssueMutation
+        ? []
+        : await issueThreadInteractionService(db).expireRequestConfirmationsSupersededByComment(
+            currentIssue,
+            comment,
+            {
+              agentId: actor.agentId,
+              userId: actor.actorType === "user" ? actor.actorId : null,
+            },
+          );
       await logExpiredRequestConfirmations({
         issue: currentIssue,
         interactions: expiredInteractions,
@@ -21766,7 +21789,7 @@ export function issueRoutes(
       });
 
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
-      void (async () => {
+      if (!browserIssueMutation) void (async () => {
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -22087,7 +22110,7 @@ export function issueRoutes(
       })();
 
 
-      await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
+      if (!browserIssueMutation) await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
       // The swarm marker comes from the request record committed with the comment.
       const [response] = swarmRequested
         ? await withAntigravitySwarmMarkers(db, currentIssue.companyId, currentIssue.id, [comment])

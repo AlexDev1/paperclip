@@ -13677,6 +13677,10 @@ export function issueService(db: Db) {
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
+        /** Server-only: browser comments record text without deciding pending interactions. */
+        preservePendingInteractions?: boolean;
+        /** Server-only: browser edits persist Paperclip content without resuming chat or admitting delivery work. */
+        browserSave?: boolean;
       },
       dbOrTx: any = db,
     ): Promise<IssueComment> {
@@ -14067,7 +14071,16 @@ export function issueService(db: Db) {
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,
-          ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
+          ...(options?.kvLabels !== undefined || (options?.browserSave === true && issue.conversationAgentId && actor.userId)
+            ? {
+                kvLabels: {
+                  ...(options?.kvLabels ?? {}),
+                  ...(options?.browserSave === true && issue.conversationAgentId && actor.userId
+                    ? { "paperclip.conversation_delivery": "save_only" }
+                    : {}),
+                },
+              }
+            : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
           sourceTrust: resolvedSourceTrust ?? null,
           createdAt: validCreatedAt ?? currentInsertTimestamp!,
@@ -14276,13 +14289,13 @@ export function issueService(db: Db) {
         }
       }
 
-      if (issue.conversationAgentId && actor.userId) {
+      if (issue.conversationAgentId && actor.userId && options?.browserSave !== true) {
         await dbOrTx.update(issues).set({ conversationState: "active" }).where(eq(issues.id, issueId));
       }
-      if (options?.mirrorToSlack && actor.userId && authorType === "user") {
+      if (options?.browserSave !== true && options?.mirrorToSlack && actor.userId && authorType === "user") {
         await mirrorSlackBoardComment(dbOrTx, comment, { attachmentIds: options.attachmentIds });
       }
-      if (authorType === "user" || actor.userId) {
+      if (options?.browserSave !== true && (authorType === "user" || actor.userId)) {
         await resumeSlackConversation(dbOrTx, issue.companyId, issueId);
       }
       // Update issue's updatedAt so comment activity is reflected in recency sorting
@@ -14295,7 +14308,7 @@ export function issueService(db: Db) {
       // inbound chat message is automatically publishable. Presentation,
       // recovery, automation, and ordinary internal agent comments stay in
       // Paperclip even while a bound conversation is active.
-      if (authorType === "agent" && isExplicitExternalAgentComment(metadata)) {
+      if (options?.browserSave !== true && authorType === "agent" && isExplicitExternalAgentComment(metadata)) {
         // An external-chat run may perform ordinary Paperclip lifecycle or
         // bookkeeping writes before its adapter result is finalized. Those
         // writes remain internal: only heartbeat's selected final presentation
@@ -14393,7 +14406,9 @@ export function issueService(db: Db) {
         authorType === "user" &&
         actor.userId &&
         actor.userId !== "board-concierge" &&
-        !createdByRunId
+        !createdByRunId &&
+        options?.preservePendingInteractions !== true &&
+        options?.browserSave !== true
       ) {
         const { issueThreadInteractionService } =
           await import("./issue-thread-interactions.js");

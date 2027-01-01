@@ -2,12 +2,14 @@ import type { BoardBootstrap } from "@paperclipai/shared";
 import { accessApi } from "./access";
 import { ApiError, detachInflightGet } from "./client";
 import { queryKeys } from "../lib/queryKeys";
+import type { DeploymentMode } from "@paperclipai/shared";
 
 export function boardAccessQueryOptions(
   userId: string | null,
   bootstrap: BoardBootstrap | undefined,
   updatedAt: number,
   onAccountChanged: () => void,
+  deploymentMode: DeploymentMode = "local_trusted",
 ) {
   const initialData = userId && bootstrap?.userId === userId && bootstrap.boardAccess.userId === userId
     ? bootstrap.boardAccess
@@ -18,8 +20,9 @@ export function boardAccessQueryOptions(
     initialDataUpdatedAt: initialData ? updatedAt : undefined,
     queryFn: async (): Promise<BoardBootstrap["boardAccess"]> => {
       // Path-only request coalescing must not join reads from two accounts.
-      detachInflightGet("/cli-auth/me");
-      const access = await accessApi.getCurrentBoardAccess();
+      const endpoint = deploymentMode === "authenticated" ? "/auth/ui-capabilities" : "/cli-auth/me";
+      detachInflightGet(endpoint);
+      const access = await accessApi.getCurrentBoardAccess(deploymentMode);
       if (access.userId !== userId) {
         onAccountChanged();
         throw new ApiError("The signed-in account changed. Checking your session again.", 401, { code: "session_changed" });

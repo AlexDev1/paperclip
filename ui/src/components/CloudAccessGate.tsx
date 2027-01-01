@@ -118,6 +118,7 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
       sessionQuery.data?.boardBootstrap,
       sessionQuery.dataUpdatedAt,
       () => { void queryClient.invalidateQueries({ queryKey: queryKeys.auth.session }); },
+      healthQuery.data?.deploymentMode ?? "authenticated",
     ),
     enabled: isAuthenticatedMode && !isBootstrapPending && !!sessionQuery.data,
     retry: retryWhileTransient,

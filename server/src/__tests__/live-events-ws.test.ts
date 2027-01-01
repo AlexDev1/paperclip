@@ -119,6 +119,41 @@ describe("setupLiveEventsWebSocketServer", () => {
     expect(socket.destroyCalls).toBe(1);
   });
 
+  it("does not reschedule session revalidation when the HTTP server closes during its query", async () => {
+    vi.useFakeTimers();
+    const server = new EventEmitter();
+    let release!: () => void, queryCalls = 0;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const db = {
+      select: () => ({ from: () => ({ where: async () => {
+        queryCalls += 1;
+        await pending;
+        return [];
+      } }) }),
+    };
+    const wss = setupLiveEventsWebSocketServer(server as never, db as never, { deploymentMode: "authenticated" });
+    const socket = Object.assign(new EventEmitter(), {
+      readyState: 1, bufferedAmount: 0, send: vi.fn(), close: vi.fn(), ping: vi.fn(), terminate: vi.fn(),
+    });
+    try {
+      wss.emit("connection", socket, { paperclipUpgradeContext: {
+        companyId: "company-1", actorId: "user-1", actor: { type: "board", userId: "user-1" }, browserSessionId: "session-1",
+      } } as never);
+      vi.advanceTimersByTime(1_000);
+      expect(queryCalls).toBe(1);
+      server.emit("close");
+      release();
+      for (let attempt = 0; attempt < 12; attempt++) await Promise.resolve();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      release();
+      socket.emit("close");
+      server.emit("close");
+      (wss as unknown as EventEmitter).emit("close");
+      vi.useRealTimers();
+    }
+  });
+
   it("handles raw upgrade socket errors during async authorization", async () => {
     const server = new EventEmitter();
     let resolveSession: (value: null) => void = () => undefined;
@@ -137,7 +172,7 @@ describe("setupLiveEventsWebSocketServer", () => {
     await flushPromises();
 
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ errorName: "Error", path: "/api/companies/company-1/events/ws" }),
+      expect.objectContaining({ handler: "live_events_ws", diagnosticCategory: "upgrade_socket_error" }),
       "live websocket upgrade socket error",
     );
     expect(socket.endedChunks).toEqual([]);
@@ -226,7 +261,7 @@ describe("setupLiveEventsWebSocketServer", () => {
     const secret = "session-cookie-secret-fixture";
     setupLiveEventsWebSocketServer(server as never, {} as never, {
       deploymentMode: "authenticated",
-      resolveSessionFromHeaders: async () => { throw new Error(`failed for ${secret}`); },
+      resolveSessionFromHeaders: async () => { throw Object.assign(new Error(`failed for ${secret}`), { name: secret, code: secret }); },
     });
 
     server.emit("upgrade", createUpgradeRequest({ url: `/api/companies/company-1/events/ws?token=${secret}` }), socket as unknown as Duplex, Buffer.alloc(0));
@@ -235,7 +270,7 @@ describe("setupLiveEventsWebSocketServer", () => {
     const logged = JSON.stringify(vi.mocked(logger.error).mock.calls);
     expect(logged).not.toContain(secret);
     expect(logged).not.toContain("?token=");
-    expect(logged).toContain("Error");
-    expect(logged).toContain("company-1");
+    expect(logged).toContain("live_events_ws");
+    expect(logged).toContain("upgrade_authorization_failed");
   });
 });

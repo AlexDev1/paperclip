@@ -286,6 +286,7 @@ export async function prepareConversationTurn(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), isNull(issueComments.authorAgentId),
           sql`${issueComments.authorUserId} is not null`,
+          sql`${issueComments.kvLabels}->>'paperclip.conversation_delivery' IS DISTINCT FROM 'save_only'`,
           comment ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select cursor.created_at, cursor.id from issue_comments cursor where cursor.id = ${comment.id}::uuid)` : sql`false`,
         )).orderBy(issueComments.createdAt, issueComments.id);
         let replyBoundary = commentId;
@@ -416,6 +417,7 @@ export async function settleConversationTurn(
               eq(issueComments.issueId, issueId),
               isNull(issueComments.deletedAt),
               sql`${issueComments.authorUserId} is not null`,
+              sql`${issueComments.kvLabels}->>'paperclip.conversation_delivery' IS DISTINCT FROM 'save_only'`,
               wake ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select cursor.created_at, cursor.id from issue_comments cursor where cursor.id = ${wake.id}::uuid)` : undefined,
             ),
           )
@@ -578,6 +580,7 @@ export async function undeliveredConversationComments(
         eq(issueComments.companyId, companyId),
         eq(issueComments.issueId, issueId),
         isNull(issueComments.deletedAt),
+        sql`${issueComments.kvLabels}->>'paperclip.conversation_delivery' IS DISTINCT FROM 'save_only'`,
         sql`${issueComments.authorUserId} is not null`,
         isNull(issueComments.authorAgentId),
         eq(issueComments.origin, "comment"),

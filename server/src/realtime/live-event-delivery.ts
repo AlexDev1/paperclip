@@ -32,6 +32,7 @@ export function createLiveEventDelivery(input: {
   socket: Socket;
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
   decorate(event: LiveEvent): Promise<LiveEvent>;
+  beforeSend?(): Promise<boolean>;
   onError(error: unknown): void;
 }) {
   const { socket } = input;
@@ -64,7 +65,26 @@ export function createLiveEventDelivery(input: {
   let congestionTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingReadTimer: ReturnType<typeof setTimeout> | undefined;
   const activityAt = new Map<string, number>();
+  const pendingControlReleases = new Set<() => void>();
   const isOpen = () => !disposed && socket.readyState === 1;
+  let sendQueue = Promise.resolve();
+  function sendFrame(encoded: string, stillCurrent?: () => boolean): Promise<boolean> {
+    const pending = sendQueue.then(async () => {
+      if (!isOpen()) return false;
+      if (input.beforeSend && !(await input.beforeSend())) return false;
+      if (!isOpen() || (stillCurrent && !stillCurrent())) return false;
+      return new Promise<boolean>(resolve => {
+        socket.send(encoded, error => {
+          if (error) {
+            socket.close(1011, "live delivery failed");
+            resolve(false);
+          } else resolve(true);
+        });
+      });
+    });
+    sendQueue = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
   const room = (bytes: number, items = 1) => retainedItems + items <= LIVE_DELIVERY_MAX_ITEMS
     && retainedBytes + bytes + (socket.bufferedAmount ?? 0) <= LIVE_DELIVERY_MAX_BYTES;
   const wants = (event: LiveEvent) => !negotiated || !transcript(event) || interests.has(runId(event) ?? "");
@@ -72,6 +92,7 @@ export function createLiveEventDelivery(input: {
     disposed = true; epoch += 1;
     for (const item of queued) { retainedBytes -= item.bytes; retainedItems -= 1; }
     queued = []; activityAt.clear(); closeReads();
+    for (const release of [...pendingControlReleases]) release();
     if (congestionTimer) clearTimeout(congestionTimer);
     if (pendingReadTimer) clearTimeout(pendingReadTimer);
     congestionTimer = pendingReadTimer = undefined;
@@ -82,8 +103,27 @@ export function createLiveEventDelivery(input: {
   }
   function control(value: object): boolean {
     const encoded = JSON.stringify(value);
-    if (!isOpen() || !room(Buffer.byteLength(encoded))) return false;
-    socket.send(encoded, error => { if (error) socket.close(1011, "live delivery failed"); });
+    const bytes = Buffer.byteLength(encoded);
+    if (!isOpen() || !room(bytes)) return false;
+    if (!input.beforeSend) {
+      socket.send(encoded, error => { if (error) socket.close(1011, "live delivery failed"); });
+      return true;
+    }
+    retainedBytes += bytes; retainedItems += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      retainedBytes -= bytes; retainedItems -= 1;
+      pendingControlReleases.delete(release);
+    };
+    pendingControlReleases.add(release);
+    void sendFrame(encoded).then(release, error => {
+      release();
+      if (!isOpen()) return;
+      input.onError(error);
+      socket.close(1011, "live delivery failed");
+    });
     return true;
   }
   function resync() {
@@ -138,10 +178,17 @@ export function createLiveEventDelivery(input: {
           if (bytes > LIVE_DELIVERY_MAX_BYTES || retainedBytes - item.bytes + bytes + (socket.bufferedAmount ?? 0) > LIVE_DELIVERY_MAX_BYTES) {
             overflow(); continue;
           }
-          socket.send(encoded, error => {
-            if (error) socket.close(1011, "live delivery failed");
-            else resync();
-          });
+          if (item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
+          if (input.beforeSend) {
+            retainedBytes += bytes - item.bytes;
+            item.bytes = bytes;
+            if (await sendFrame(encoded, () => item.epoch === epoch && wants(item.event))) resync();
+          } else {
+            socket.send(encoded, error => {
+              if (error) socket.close(1011, "live delivery failed");
+              else resync();
+            });
+          }
         } catch (error) {
           if (!isOpen()) continue;
           input.onError(error);

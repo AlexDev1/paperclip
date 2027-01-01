@@ -5,14 +5,14 @@ import { idleWorkSnapshot } from "../services/task-admission.js";
 
 const event = (seq = 1, runId = "run-1"): LiveEvent => ({ id: seq, companyId: "company", type: "heartbeat.run.log",
   createdAt: "2026-10-24T00:00:00Z", payload: { runId, agentId: "agent", seq, chunk: "output" } });
-function fixture(authorize = vi.fn(async (value: LiveEvent, _reads?: LiveDeliveryReads) => value as LiveEvent | null)) {
+function fixture(authorize = vi.fn(async (value: LiveEvent, _reads?: LiveDeliveryReads) => value as LiveEvent | null), beforeSend?: () => Promise<boolean>) {
   const frames: any[] = [];
   const socket = { readyState: 1, bufferedAmount: 0, send: vi.fn((text: string, callback?: (error?: Error) => void) => {
     frames.push(JSON.parse(text)); callback?.();
   }), close: vi.fn() };
   const decorate = vi.fn(async (value: LiveEvent) => ({ ...value, toastEligible: true }));
   const onError = vi.fn();
-  const delivery = createLiveEventDelivery({ socket, authorize, decorate, onError });
+  const delivery = createLiveEventDelivery({ socket, authorize, decorate, onError, beforeSend });
   const subscribe = (runIds: string[], revision = 1) => delivery.receive(JSON.stringify({ type: "live.interests", version: 1, revision, runIds }));
   return { socket, frames, delivery, subscribe, authorize, decorate, onError };
 }
@@ -135,6 +135,136 @@ it("keeps older clients connected after a failed permission read and authorizes 
   expect(f.socket.close).not.toHaveBeenCalled();
   expect(f.onError).toHaveBeenCalledOnce();
   f.delivery.dispose();
+});
+it("rechecks session state at the send boundary after async event preparation", async () => {
+  let release!: () => void, entered!: () => void;
+  const prepared = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let sessionActive = true;
+  const beforeSend = vi.fn(async () => sessionActive);
+  const f = fixture(undefined, beforeSend);
+  f.decorate.mockImplementationOnce(async value => {
+    entered();
+    await prepared;
+    return { ...value, toastEligible: true };
+  });
+  try {
+    f.delivery.enqueue({ ...event(), type: "heartbeat.run.status" });
+    await started;
+    sessionActive = false;
+    release();
+    await settle();
+    expect(beforeSend).toHaveBeenCalledOnce();
+    expect(f.frames.filter(frame => frame.type === "heartbeat.run.status")).toEqual([]);
+    expect(f.socket.send).not.toHaveBeenCalled();
+  } finally {
+    release();
+    f.delivery.dispose();
+  }
+});
+it.each(["interest change", "epoch invalidation"])("does not send an event after %s while session validation is pending", async invalidation => {
+  let release!: (active: boolean) => void, entered!: () => void;
+  const pending = new Promise<boolean>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const beforeSend = vi.fn(async () => true);
+  const f = fixture(undefined, beforeSend);
+  try {
+    f.subscribe(["run-1"]);
+    await settle();
+    beforeSend.mockImplementationOnce(async () => { entered(); return pending; });
+    f.delivery.enqueue(event());
+    await started;
+    if (invalidation === "interest change") f.subscribe([], 2);
+    else f.delivery.requestResync();
+    release(true);
+    await settle();
+    expect(f.frames.filter(frame => frame.type === "heartbeat.run.log")).toEqual([]);
+    if (invalidation === "interest change") {
+      expect(f.frames).toContainEqual(expect.objectContaining({ type: "live.subscribed", revision: 2 }));
+    } else {
+      expect(f.frames).toContainEqual(expect.objectContaining({ type: "live.resync" }));
+    }
+  } finally {
+    release(true);
+    f.delivery.dispose();
+  }
+});
+it("counts a control frame held by session validation against the shared queue budget", async () => {
+  let release!: (active: boolean) => void, entered!: () => void;
+  const pending = new Promise<boolean>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const beforeSend = vi.fn(async () => true);
+  const f = fixture(undefined, beforeSend);
+  try {
+    f.subscribe(["run-1"]);
+    await settle();
+    beforeSend.mockImplementationOnce(async () => { entered(); return pending; });
+    f.subscribe(["run-1"], 2);
+    await started;
+    expect(f.delivery.metrics().retainedItems).toBe(1);
+    for (let seq = 1; seq < LIVE_DELIVERY_MAX_ITEMS; seq++) f.delivery.enqueue(event(seq));
+    expect(f.delivery.metrics().retainedItems).toBe(LIVE_DELIVERY_MAX_ITEMS);
+    expect(f.delivery.metrics().retainedBytes).toBeLessThanOrEqual(LIVE_DELIVERY_MAX_BYTES);
+    f.delivery.enqueue(event(LIVE_DELIVERY_MAX_ITEMS + 1));
+    expect(f.delivery.metrics().retainedItems).toBeLessThanOrEqual(LIVE_DELIVERY_MAX_ITEMS);
+    expect(f.delivery.metrics().retainedBytes).toBeLessThanOrEqual(LIVE_DELIVERY_MAX_BYTES);
+    release(true);
+    await settle();
+    expect(f.delivery.metrics()).toMatchObject({ retainedItems: 0, retainedBytes: 0, needsResync: true });
+    expect(f.frames.filter(frame => frame.type === "heartbeat.run.log")).toEqual([]);
+  } finally {
+    release(true);
+    f.delivery.dispose();
+  }
+});
+it("reserves the decorated frame size before admitting control frames while session validation is pending", async () => {
+  let release!: (active: boolean) => void, entered!: () => void;
+  const pending = new Promise<boolean>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const beforeSend = vi.fn(async () => true);
+  const f = fixture(undefined, beforeSend);
+  const control = { type: "live.capabilities", version: 1, capabilities: ["run-interests"] };
+  const controlBytes = Buffer.byteLength(JSON.stringify(control));
+  const source = { ...event(), type: "heartbeat.run.status" as const, payload: { ...event().payload, chunk: "" } };
+  const decoratedBase = { ...source, toastEligible: false };
+  const chunkBytes = LIVE_DELIVERY_MAX_BYTES - Buffer.byteLength(JSON.stringify(decoratedBase)) - controlBytes + 1;
+  source.payload.chunk = "x".repeat(chunkBytes);
+  const eventBytes = Buffer.byteLength(JSON.stringify({ ...source, toastEligible: false }));
+  const sourceBytes = Buffer.byteLength(JSON.stringify(source));
+  expect(sourceBytes + controlBytes).toBeLessThanOrEqual(LIVE_DELIVERY_MAX_BYTES);
+  expect(eventBytes + controlBytes).toBeGreaterThan(LIVE_DELIVERY_MAX_BYTES);
+  try {
+    f.subscribe(["run-1"]);
+    await settle();
+    f.decorate.mockImplementationOnce(async value => ({ ...value, toastEligible: false }));
+    beforeSend.mockImplementationOnce(async () => { entered(); return pending; });
+    f.delivery.enqueue(source);
+    await started;
+    f.delivery.receive(JSON.stringify({ type: "live.hello", version: 1 }));
+    expect(f.delivery.metrics()).toMatchObject({ retainedItems: 1, retainedBytes: eventBytes });
+    expect(f.frames.filter(frame => frame.type === "live.capabilities")).toEqual([]);
+    release(true);
+    await settle();
+    expect(f.delivery.metrics()).toMatchObject({ retainedItems: 0, retainedBytes: 0 });
+  } finally {
+    release(true);
+    f.delivery.dispose();
+  }
+});
+it("does not send live.resync after browser session revocation or expiry", async () => {
+  let active = true;
+  const beforeSend = vi.fn(async () => active);
+  const f = fixture(undefined, beforeSend);
+  try {
+    f.subscribe(["run-1"]);
+    await settle();
+    expect(f.frames).toContainEqual(expect.objectContaining({ type: "live.subscribed" }));
+    active = false;
+    f.delivery.requestResync();
+    await settle();
+    expect(f.frames.filter(frame => frame.type === "live.resync")).toEqual([]);
+    expect(f.socket.send.mock.calls.some(([encoded]) => JSON.parse(encoded).type === "live.resync")).toBe(false);
+  } finally { f.delivery.dispose(); }
 });
 it("rejects unbounded interest sets and stale revision commands", () => {
   const f = fixture(); f.subscribe(["run-1"]); f.subscribe([], 1);

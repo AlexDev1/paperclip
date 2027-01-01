@@ -94,7 +94,7 @@ import {
 } from "./services/company-import-transfers.js";
 import { registerImportSpoolCleanupWork } from "./services/import-spool-cleanup-work.js";
 import { companyTransferRunService } from "./services/company-transfer-runs.js";
-import { healthRoutes } from "./routes/health.js";
+import { browserHealthRoutes, healthRoutes } from "./routes/health.js";
 import { readinessRoutes } from "./routes/ready.js";
 import { livenessRoutes } from "./routes/liveness.js";
 import { cloudRuntimeIdentityMiddleware } from "./middleware/cloud-runtime-identity.js";
@@ -784,6 +784,7 @@ export async function createApp(
   api.use(agentAvatars.router);
   api.use(boardMutationGuard());
   api.use("/health", health);
+  api.use("/browser", browserHealthRoutes({ deploymentMode: opts.deploymentMode }));
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));

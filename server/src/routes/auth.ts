@@ -19,6 +19,7 @@ import {
   setResolvedOnboardingVariant,
 } from "../services/cloud-posthog-cohort.js";
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
+import { boardAuthService } from "../services/board-auth.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
   const user = await db
@@ -48,6 +49,36 @@ const warnBrowserTracing = warnOnce((message) => logger.warn(message));
 
 export function authRoutes(db: Db) {
   const router = Router();
+
+  router.all("/ui-capabilities", async (req, res) => {
+    if (
+      req.method !== "GET" ||
+      req.actor.type !== "board" ||
+      !["session", "cloud_tenant"].includes(req.actor.source ?? "") ||
+      !req.actor.userId
+    ) {
+      res.status(403).json({ error: "Browser session required" });
+      return;
+    }
+    if (Object.keys(req.query).length > 0) {
+      res.status(403).json({ error: "Browser capability query parameters are not allowed" });
+      return;
+    }
+
+    const accessSnapshot = await boardAuthService(db).resolveBoardAccess(req.actor.userId);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      user: accessSnapshot.user,
+      userId: req.actor.userId,
+      isInstanceAdmin: req.actor.source === "cloud_tenant"
+        ? req.actor.isInstanceAdmin === true
+        : accessSnapshot.isInstanceAdmin,
+      companyIds: accessSnapshot.companyIds,
+      memberships: accessSnapshot.memberships,
+      source: req.actor.source,
+      keyId: null,
+    });
+  });
 
   router.get("/get-session", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {

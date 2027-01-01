@@ -1347,6 +1347,50 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     });
   });
 
+  it.each(["request_confirmation", "ask_user_questions"] as const)(
+    "preserves pending %s when a browser comment is saved through the service", async kind => {
+      const companyId = await seedAssignableAgentCompany();
+      const issue = await svc.create(companyId, {
+        title: "Save browser comment",
+        description: null,
+        status: "in_review",
+        priority: "medium",
+      });
+      const interactionId = randomUUID();
+      await db.insert(issueThreadInteractions).values({
+        id: interactionId,
+        companyId,
+        issueId: issue.id,
+        kind,
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        payload: (kind === "ask_user_questions"
+          ? {
+              version: 1,
+              supersedeOnUserComment: true,
+              questions: [{
+                id: "confirm",
+                prompt: "Confirm this request",
+                selectionMode: "single",
+                options: [{ id: "yes", label: "Yes" }],
+              }],
+            }
+          : { version: 1, prompt: "Confirm this request", supersedeOnUserComment: true }) as never,
+      });
+
+      const comment = await svc.addComment(issue.id, "Browser note", { userId: "local-board" }, {
+        preservePendingInteractions: true,
+      });
+
+      expect(await db.select().from(issueComments).where(eq(issueComments.id, comment.id)))
+        .toMatchObject([{ body: "Browser note", authorUserId: "local-board" }]);
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId)))
+        .toMatchObject([{ status: "pending", result: null, resolvedAt: null }]);
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.thread_interaction_expired")))
+        .toHaveLength(0);
+    },
+  );
+
   it("keeps interactions pending when the board concierge adds a comment", async () => {
     const companyId = await seedAssignableAgentCompany();
     const issue = await svc.create(companyId, {
