@@ -1241,7 +1241,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     void client.cancelQueries({ predicate: matches }, { revert: false, silent: true });
     for (const query of client.getQueryCache().getAll().filter(query => matches(query) && !confirmedDetails.has(query))) {
       blockedQueries.add(query.queryHash);
-      query.setState({ data: undefined, dataUpdatedAt: 0, error, status: "error", fetchStatus: "idle" });
+      query.setState({ data: undefined, dataUpdatedAt: 0, error: error instanceof Error ? error : new Error(String(error)), status: "error", fetchStatus: "idle" });
     }
     if (userId) scrubSaved(userId, saved);
     flush();

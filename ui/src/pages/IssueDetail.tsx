@@ -3667,6 +3667,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const {
     data: interactions = [],
     isLoading: interactionsLoading,
+    isError: interactionsError,
     refetch: refetchInteractions,
   } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId!),

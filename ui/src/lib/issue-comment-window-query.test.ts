@@ -269,10 +269,10 @@ describe("getIssueRecentCommentsQueryOptions", () => {
       vi.mocked(issuesApi.listComments).mockImplementation(async (ref, filters) => {
         const query = new URLSearchParams(filters as Record<string, string>).toString();
         requests.push(`/issues/${ref}/comments?${query}`);
-        if (filters.after === "R") throw new ApiError("Denied", refusalStatus, {});
-        if (filters.after === "c1" || filters.after === `c1-${firstRef}`) return rows.slice(1, 51) as never;
-        if (filters.after === "c51") return rows.slice(51) as never;
-        if (filters.order === "desc") return fresh(ref) as never;
+        if (filters?.after === "R") throw new ApiError("Denied", refusalStatus, {});
+        if (filters?.after === "c1" || filters?.after === `c1-${firstRef}`) return rows.slice(1, 51) as never;
+        if (filters?.after === "c51") return rows.slice(51) as never;
+        if (filters?.order === "desc") return fresh(ref) as never;
         return [] as never;
       });
 
