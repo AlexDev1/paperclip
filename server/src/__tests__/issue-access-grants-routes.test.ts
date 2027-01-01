@@ -12,6 +12,9 @@ import {
   companies,
   companyMemberships,
   createDb,
+  documents,
+  documentRevisions,
+  issuePlanDecompositions,
   heartbeatRuns,
   issueAccessGrants,
   issueComments,
@@ -220,6 +223,39 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
       openIssue,
     };
   }
+
+  it("limits roadmap revision membership to readable tasks in the source project", async () => {
+    const f = await seedFixture();
+    const { companyId, openIssue } = f;
+    const app = request(await createApp(db, boardActor(companyId, f.memberId)));
+    const [child] = await db.insert(issues).values({
+      companyId, title: "Visible result", status: "todo", parentId: openIssue.id,
+    }).returning();
+    const [otherProject] = await db.insert(projects).values({ companyId, name: "Second project" }).returning();
+    const [outside] = await db.insert(issues).values({
+      companyId, title: "Outside this roadmap", status: "todo", projectId: otherProject!.id,
+    }).returning();
+    const [doc] = await db.insert(documents).values({ companyId, title: "Plan", latestBody: "Scope" }).returning();
+    const [revision] = await db.insert(documentRevisions).values({
+      companyId, documentId: doc!.id, revisionNumber: 1, body: "Scope",
+    }).returning();
+    await db.insert(issuePlanDecompositions).values({
+      companyId, sourceIssueId: openIssue.id, acceptedPlanRevisionId: revision!.id,
+      status: "completed", requestedChildCount: 3, requestFingerprint: "private-child",
+      childIssueIds: [child!.id, f.privateIssueId, outside!.id],
+    });
+    const get = (id: string) => app.get(`/api/issues/${id}/accepted-plan-decompositions?view=roadmap`);
+    await get(f.privateIssueId).expect(404);
+    const original = await app.get(`/api/issues/${openIssue.id}/accepted-plan-decompositions`).expect(200);
+    expect(original.body[0].childIssueIds).toEqual([child!.id, outside!.id]);
+    expect(original.body[0].requestedChildCount).toBe(2);
+    expect(original.body[0].childIssues.map((row: { id: string }) => row.id).sort()).toEqual([child!.id, outside!.id].sort());
+    const response = await get(openIssue.id).expect(200);
+    expect(response.body).toEqual([{
+      acceptedPlanRevisionId: revision!.id, acceptedPlanRevisionNumber: 1,
+      status: "completed", childIssueIds: [child!.id],
+    }]);
+  });
 
   it("batches current PR work products with the same issue access as individual reads", async () => {
     const fixture = await seedFixture();

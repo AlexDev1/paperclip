@@ -26,6 +26,7 @@ import { IssuesList } from "../components/IssuesList";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { PageTabBar } from "../components/PageTabBar";
+import { ProjectRoadmap } from "./project-detail/ProjectRoadmap";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
 import { SummarySlotCard } from "../components/SummarySlotCard";
 import { MembershipAction } from "../components/MembershipAction";
@@ -55,7 +56,7 @@ import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 /* ── Top-level tab types ── */
 
-type ProjectBaseTab = "list" | "plugin-operations" | "workspaces" | "configuration" | "budget";
+type ProjectBaseTab = "roadmap" | "list" | "plugin-operations" | "workspaces" | "configuration" | "budget";
 type ProjectPluginTab = `plugin:${string}`;
 type ProjectTab = ProjectBaseTab | ProjectPluginTab;
 
@@ -73,6 +74,7 @@ function resolveProjectTab(pathname: string, projectId: string): ProjectTab | nu
   if (tab === "budget") return "budget";
   if (tab === "issues") return "list";
   if (tab === "plugin-operations") return "plugin-operations";
+  if (tab === "roadmap") return "roadmap";
   if (tab === "workspaces") return "workspaces";
   return null;
 }
@@ -563,6 +565,10 @@ export function ProjectDetail() {
       navigate(`/projects/${canonicalProjectRef}/plugin-operations`, { replace: true });
       return;
     }
+    if (activeTab === "roadmap") {
+      navigate(`/projects/${canonicalProjectRef}/roadmap${location.search}`, { replace: true });
+      return;
+    }
     if (activeTab === "workspaces") {
       navigate(`/projects/${canonicalProjectRef}/workspaces`, { replace: true });
       return;
@@ -576,7 +582,7 @@ export function ProjectDetail() {
       return;
     }
     navigate(`/projects/${canonicalProjectRef}`, { replace: true });
-  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate, location.pathname]);
+  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate, location.pathname, location.search]);
 
   useEffect(() => {
     closePanel();
@@ -705,6 +711,9 @@ export function ProjectDetail() {
     if (project?.id) {
       try { cachedTab = localStorage.getItem(`paperclip:project-tab:${project.id}`); } catch {}
     }
+    if (cachedTab === "roadmap") {
+      return <Navigate to={`/projects/${canonicalProjectRef}/roadmap`} replace />;
+    }
     if (cachedTab === "overview") {
       return <Navigate to={`/projects/${canonicalProjectRef}/configuration`} replace />;
     }
@@ -753,7 +762,9 @@ export function ProjectDetail() {
       navigate(`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(tab)}`);
       return;
     }
-    if (tab === "workspaces") {
+    if (tab === "roadmap") {
+      navigate(`/projects/${canonicalProjectRef}/roadmap`);
+    } else if (tab === "workspaces") {
       navigate(`/projects/${canonicalProjectRef}/workspaces`);
     } else if (tab === "budget") {
       navigate(`/projects/${canonicalProjectRef}/budget`);
@@ -892,6 +903,7 @@ export function ProjectDetail() {
         <PageTabBar
           items={[
             { value: "list", label: "Tasks" },
+            { value: "roadmap", label: "Roadmap" },
 
             ...(project.managedByPlugin ? [{ value: "plugin-operations", label: "Plugin operations" }] : []),
             ...(showWorkspacesTab ? [{ value: "workspaces", label: "Workspaces" }] : []),
@@ -909,6 +921,16 @@ export function ProjectDetail() {
       </Tabs>
 
 
+
+      {activeTab === "roadmap" && project.companyId === resolvedCompanyId && (
+        <ProjectRoadmap
+          key={project.id}
+          project={project}
+          workspaces={workspaceTabExecutionWorkspacesQuery.isError ? undefined : workspaceTabExecutionWorkspacesQuery.data}
+          workspaceError={isolatedWorkspacesEnabled && workspaceTabExecutionWorkspacesQuery.isError}
+          workspaceEnabled={isolatedWorkspacesEnabled}
+        />
+      )}
 
       {activeTab === "list" && project?.id && resolvedCompanyId && (
         <ProjectIssuesList projectId={project.id} companyId={resolvedCompanyId} />

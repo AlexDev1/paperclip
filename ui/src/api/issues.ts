@@ -1,5 +1,5 @@
 import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
-import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
+import { ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
 import type { IssueSummary } from "@paperclipai/shared";
@@ -7,6 +7,8 @@ import type { ExecutionReconciliation } from "@paperclipai/shared";
 import type { IssueContextUsage } from "@paperclipai/shared";
 import type {
   AcceptedPlanDecompositionSummary,
+  IssueDocumentBatch,
+  IssueDocumentSummary,
   AskUserQuestionsAnswer,
   Approval,
   CompactIssue,
@@ -623,6 +625,10 @@ export const issuesApi = {
     ),
   listInteractions: (id: string) =>
     api.get<IssueThreadInteraction[]>(`/issues/${id}/interactions`, { fresh: true, cache: "no-store" }),
+  roadmapMembership: (id: string) =>
+    api.get<Pick<AcceptedPlanDecompositionSummary,
+      "acceptedPlanRevisionId" | "acceptedPlanRevisionNumber" | "status" | "childIssueIds"
+    >[]>(`/issues/${id}/accepted-plan-decompositions?view=roadmap`),
   listAcceptedPlanDecompositions: (id: string) =>
     api.get<AcceptedPlanDecompositionSummary[]>(
       `/issues/${id}/accepted-plan-decompositions`,
@@ -761,6 +767,20 @@ export const issuesApi = {
     api.get<IssueDocument[]>(
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,
     ),
+  planSummaries: async (companyId: string, ids: string[], options?: RequestOptions) => {
+    const summaries: IssueDocumentSummary[] = [];
+    for (let i = 0; i < ids.length; i += ISSUE_DOCUMENT_BATCH_MAX_IDS) {
+      const batch = ids.slice(i, i + ISSUE_DOCUMENT_BATCH_MAX_IDS);
+      const params = new URLSearchParams({ key: "plan", issueIds: batch.join(","), includeBody: "false" });
+      const { items } = await api.get<IssueDocumentBatch>(
+        `/companies/${companyId}/issue-documents?${params}`, { ...options, cache: "no-store" },
+      );
+      for (const item of items) {
+        if (item.document) summaries.push(item.document);
+      }
+    }
+    return summaries;
+  },
   getDocument: (id: string, key: string) =>
     api.get<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,

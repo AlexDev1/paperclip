@@ -106,6 +106,15 @@ The response also includes:
 - `channelPath`: normalized channel path (`string | null`) on full detail, `view=core`, and `view=chat-bootstrap` responses when `channelId` is present and readable under the caller's headless scopes and channel access (`null` otherwise)
 - headless coordination fields stored on the issue (`channelId`, `createdByProfile`, `kvLabels`, `schemaBlocks`, `resultSchemaRef`, `claimEpoch`, `claimHolderAgentId`, `claimHolderUserId`, `claimHolderProfile`, `claimLeasedAt`, `claimLeaseExpiresAt`, `claimAttemptCount`); `claimTokenHash` is internal lease verification material and is omitted from all serialized issue responses
 
+## Read plan revision membership
+
+`GET /api/issues/{issueId}/accepted-plan-decompositions?view=roadmap` returns
+`acceptedPlanRevisionId`, `acceptedPlanRevisionNumber`, `status` and
+`childIssueIds` for each decomposition. The IDs cover readable, non-hidden
+tasks in the source project. A completed decomposition means task creation
+finished. Load current task status separately. Both views require access
+to the source and filter children by the caller's read access.
+
 ## Create Issue
 
 ```

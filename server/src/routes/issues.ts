@@ -5877,7 +5877,7 @@ export function issueRoutes(
 
   type IssueEdgeReference = IssueRelationIssueSummary | IssueLockedStub;
 
-  async function readableIssueIds(req: Request, companyId: string, ids: string[]) {
+  async function readableIssueIds(req: Request, companyId: string, ids: string[], projectId?: string | null) {
     const uniqueIds = [...new Set(ids)];
     if (uniqueIds.length === 0) return new Set<string>();
     const rows = await db
@@ -5891,7 +5891,14 @@ export function issueRoutes(
         status: issueRows.status,
       })
       .from(issueRows)
-      .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, uniqueIds)));
+      .where(and(
+        eq(issueRows.companyId, companyId),
+        inArray(issueRows.id, uniqueIds),
+        projectId === undefined ? undefined : and(
+          projectId === null ? isNull(issueRows.projectId) : eq(issueRows.projectId, projectId),
+          isNull(issueRows.hiddenAt),
+        ),
+      ));
     return new Set((await filterIssuesForActor(req, rows)).map((row) => row.id));
   }
 
@@ -15003,11 +15010,31 @@ export function issueRoutes(
       getIssueById(req, sourceIssueId),
       "Issue not found",
     );
-    if (!sourceIssue) return;
-    const decompositions = await svc.listAcceptedPlanDecompositions(
-      sourceIssue.id,
+    if (!sourceIssue || !(await assertIssueReadAllowed(req, res, sourceIssue))) return;
+    const decompositions = await svc.listAcceptedPlanDecompositions(sourceIssue.id);
+    const roadmap = req.query.view === "roadmap";
+    const readable = await readableIssueIds(
+      req, sourceIssue.companyId, decompositions.flatMap((row) => row.childIssueIds),
+      roadmap ? sourceIssue.projectId : undefined,
     );
-    res.json(decompositions);
+    res.json(decompositions.map((row) => {
+      const childIssueIds = row.childIssueIds.filter((id) => readable.has(id));
+      if (roadmap) {
+        return {
+          acceptedPlanRevisionId: row.acceptedPlanRevisionId,
+          acceptedPlanRevisionNumber: row.acceptedPlanRevisionNumber,
+          status: row.status,
+          childIssueIds,
+        };
+      }
+      return {
+        ...row,
+        childIssueIds,
+        childIssues: row.childIssues.filter((child) => readable.has(child.id)),
+        requestedChildCount: childIssueIds.length === row.childIssueIds.length
+          ? row.requestedChildCount : childIssueIds.length,
+      };
+    }));
   });
 
   router.post(
