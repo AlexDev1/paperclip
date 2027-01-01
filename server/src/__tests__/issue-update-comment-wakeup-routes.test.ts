@@ -1,6 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
+import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
@@ -8,14 +9,14 @@ vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => 
   readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
 }));
 
+const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("../services/activity-log.js", () => ({
-  logActivity: vi.fn(async () => undefined),
+  logActivity: mockLogActivity,
   publishActivity: vi.fn(),
 }));
 
-vi.mock("../services/fast-responses.js", () => ({
-  enqueueFastResponse: vi.fn(async () => undefined),
-}));
+const mockEnqueueFastResponse = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock("../services/fast-responses.js", () => ({ enqueueFastResponse: mockEnqueueFastResponse }));
 
 const ASSIGNEE_AGENT_ID = "11111111-1111-4111-8111-111111111111";
 const PREVIOUS_AGENT_ID = "22222222-2222-4222-8222-222222222222";
@@ -36,6 +37,7 @@ const mockIssueService = vi.hoisted(() => ({
   getCurrentScheduledRetry: vi.fn(),
   listReviewAttention: vi.fn(),
 }));
+const mockRouteLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
 
 const mockPauseGate = vi.hoisted(() => vi.fn(async (): Promise<Record<string, unknown> | null> => null));
 const mockExecutionBlocker = vi.hoisted(() => vi.fn(async (): Promise<Record<string, unknown> | null> => null));
@@ -148,7 +150,7 @@ const createServicesMock = vi.hoisted(() => () => ({
   issueTreeControlService: () => ({ getActivePauseHoldGate: mockPauseGate }),
   issueService: () => mockIssueService,
   issueThreadInteractionService: () => mockIssueThreadInteractionService,
-  logActivity: vi.fn(async () => undefined),
+  logActivity: mockRouteLogActivity,
   projectService: () => ({}),
   questionResponseDeliveryService: () => ({
     deliver: vi.fn(async () => undefined),
@@ -179,7 +181,8 @@ async function loadAppModules() {
 }
 
 async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
-  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any)) {
+  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any),
+  actorSource: "local_implicit" | "session" | "board_key" = "local_implicit") {
   const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
   const app = express();
   app.use(express.json());
@@ -188,7 +191,7 @@ async function createApp(transaction: (callback: (tx: Record<string, never>) => 
       type: "board",
       userId: "local-board",
       companyIds: ["company-1"],
-      source: "local_implicit",
+      source: actorSource,
       runId: req.header("x-paperclip-run-id") ?? null,
       isInstanceAdmin: false,
     };
@@ -231,7 +234,7 @@ describe("issue update comment wakeups", () => {
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
     await loadAppModules();
-  });
+  }, 120_000);
 
   beforeEach(() => {
     vi.resetAllMocks();
@@ -306,7 +309,7 @@ describe("issue update comment wakeups", () => {
 
     const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(effects).toEqual(["stop", "update"]);
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledOnce();
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(SOURCE_RUN_ID,
@@ -716,6 +719,117 @@ describe("issue update comment wakeups", () => {
     );
   });
 
+  it("stores browser PATCH comments without changing status or waking assigned work", async () => {
+    const existing = makeIssue({ assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "in_progress" });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockResolvedValue(existing);
+    mockIssueService.addComment.mockResolvedValue({ id: "browser-patch-comment", issueId: existing.id, companyId: existing.companyId, body: "Note" });
+
+    const res = await request(await createApp(undefined, "session"))
+      .patch(`/api/browser/issues/${existing.id}`)
+      .send({ comment: "Note" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe(existing.id);
+    expect(res.body.status).toBe("in_progress");
+    expect(mockIssueService.addComment).toHaveBeenCalledOnce();
+    expect(mockIssueService.addComment.mock.calls[0]?.[3]).toEqual(expect.objectContaining({
+      browserSave: true,
+    }));
+    expect(mockIssueThreadInteractionService.expireRequestConfirmationsSupersededByComment).not.toHaveBeenCalled();
+    expect(mockRouteLogActivity).toHaveBeenCalled();
+    expect(mockEnqueueFastResponse).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("does not normalize a pending execution stage during a browser PATCH", async () => {
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [{
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        type: "approval",
+        participants: [{ type: "user", userId: "local-board" }],
+      }],
+    });
+    const existing = makeIssue({
+      status: "todo",
+      assigneeAgentId: null,
+      assigneeUserId: "local-board",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: policy!.stages[0]!.id,
+        currentStageIndex: 0,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", userId: "local-board" },
+        returnAssignee: { type: "user", userId: "local-board" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockImplementation(async (_id, patch) => ({ ...existing, ...patch }));
+    mockIssueService.addComment.mockResolvedValue({
+      id: "browser-patch-stage-comment",
+      issueId: existing.id,
+      companyId: existing.companyId,
+      body: "Ordinary note",
+    });
+
+    const res = await request(await createApp(undefined, "session"))
+      .patch(`/api/browser/issues/${existing.id}`)
+      .send({ title: "Edited title", comment: "Ordinary note" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockIssueService.update).toHaveBeenCalledWith(existing.id, expect.objectContaining({ title: "Edited title" }));
+    expect(res.body.status).toBe("todo");
+    expect(res.body.assigneeUserId).toBe("local-board");
+    const persistedPatch = mockIssueService.update.mock.calls[0]![1] as Record<string, unknown>;
+    expect(persistedPatch.status).toBeUndefined();
+    expect(persistedPatch.executionState).toBeUndefined();
+    expect(persistedPatch.assigneeUserId).toBeUndefined();
+    expect(mockIssueService.addComment).toHaveBeenCalledOnce();
+    expect(mockEnqueueFastResponse).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("stores browser POST comments without changing status or waking assigned work", async () => {
+    const existing = makeIssue({ assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "blocked" });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.addComment.mockResolvedValue({ id: "browser-post-comment", issueId: existing.id, companyId: existing.companyId, body: "Note" });
+
+    const res = await request(await createApp(undefined, "session"))
+      .post(`/api/browser/issues/${existing.id}/comments`)
+      .send({ body: "Note" });
+
+    expect(res.status).toBe(201);
+    expect(res.body.issueId).toBe(existing.id);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment.mock.calls[0]?.[3]).toEqual(expect.objectContaining({
+      browserSave: true,
+    }));
+    expect(mockIssueThreadInteractionService.expireRequestConfirmationsSupersededByComment).not.toHaveBeenCalled();
+    expect(mockRouteLogActivity).toHaveBeenCalled();
+    expect(mockEnqueueFastResponse).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    expect(res.body.body).toBe("Note");
+  });
+
+  it.each([
+    ["PATCH", "/api/browser/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", { title: "Denied" }],
+    ["PATCH", "/api/BROWSER/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", { title: "Denied" }],
+    ["POST", "/api/browser/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/comments", { body: "Denied" }],
+    ["POST", "/api/BROWSER/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/comments", { body: "Denied" }],
+  ] as const)("rejects machine auth on the registered browser route: %s %s", async (method, path, body) => {
+    const app = await createApp(undefined, "board_key");
+    const response = method === "PATCH"
+      ? await request(app).patch(path).send(body)
+      : await request(app).post(path).send(body);
+
+    expect(response.status).toBe(403);
+    expect(mockIssueService.getById).not.toHaveBeenCalled();
+  });
+
   it.each([null, "active"] as const)("wakes the assignee on top-level board comments with external conversation %s", async (externalConversationState) => {
     const existing = makeIssue({
       externalConversationState,
@@ -774,6 +888,7 @@ describe("issue update comment wakeups", () => {
     mockIssueService.addComment.mockResolvedValue({ id: "comment-reopen-slack", issueId: existing.id, companyId: existing.companyId, body: "Continue from Paperclip" });
     const res = await request(await createApp()).post(`/api/issues/${existing.id}/comments`).send({ body: "Continue from Paperclip", reopen: true });
     expect(res.status).toBe(201);
+    expect(mockIssueThreadInteractionService.expireRequestConfirmationsSupersededByComment).toHaveBeenCalledOnce();
     await vi.waitFor(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1));
     expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(ASSIGNEE_AGENT_ID, expect.objectContaining({
       contextSnapshot: expect.objectContaining({ source: "issue.comment.reopen", taskKey: existing.identifier, wakeCommentId: "comment-reopen-slack" }),

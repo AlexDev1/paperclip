@@ -2,6 +2,7 @@ import { QueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { issuesApi } from "@/api/issues";
+import { ApiError } from "@/api/api-error";
 import { activityApi } from "@/api/activity";
 import { heartbeatsApi } from "@/api/heartbeats";
 import {
@@ -11,7 +12,11 @@ import {
 } from "./issue-chat-history-queries";
 import {
   fetchIssueDetail,
+  getIssueCoreQueryOptions,
+  getIssueReadAccessError,
+  hasConfirmedIssueProjection,
   getCachedIssueDetail,
+  isCurrentIssueCommentPageRead,
   prefetchIssueDetail,
   prefetchIssueDetailForNavigation,
   seedIssueDetailCache,
@@ -97,6 +102,62 @@ describe("issueDetailCache", () => {
     vi.clearAllMocks();
   });
 
+  it("keeps a readable core task available when the richer detail read is denied", () => {
+    expect(getIssueReadAccessError({ status: 403 }, undefined, true)).toBeUndefined();
+  });
+
+  it("confirms a current full or core projection through either issue alias", () => {
+    const issue = createIssue();
+    queryClient.setQueryData([...queryKeys.issues.detail(issue.id), "core"], issue);
+    expect(hasConfirmedIssueProjection(queryClient, issue.identifier, issue)).toBe(true);
+
+    queryClient.clear();
+    queryClient.setQueryData(queryKeys.issues.detail(issue.identifier!), issue);
+    expect(hasConfirmedIssueProjection(queryClient, issue.id, issue)).toBe(true);
+
+    queryClient.clear();
+    expect(hasConfirmedIssueProjection(queryClient, issue.id, issue)).toBe(false);
+  });
+
+  it("waits for a pending alternative instead of trusting stale or restored detail data", () => {
+    expect(getIssueReadAccessError({ status: 403 }, undefined, false, true)).toBeUndefined();
+    expect(getIssueReadAccessError({ status: 403 }, undefined, false, false)).toMatchObject({ status: 403 });
+  });
+
+  it("denies opening when both task reads are forbidden", () => {
+    const detailDenied = new ApiError("Forbidden", 403, {});
+    const coreDenied = new ApiError("Not found", 404, {});
+    expect(getIssueReadAccessError(detailDenied, coreDenied, false)).toBe(coreDenied);
+  });
+
+  it("rechecks the core projection after full detail is denied and stops after recovery", async () => {
+    const ref = "TST-1";
+    const options = getIssueCoreQueryOptions(queryClient, ref);
+    const check = () => options.refetchInterval({ state: { status: "success" } } as never);
+    expect(check()).toBe(false);
+    await queryClient.fetchQuery({ queryKey: queryKeys.issues.detail(ref), queryFn: async () => {
+      throw new ApiError("Forbidden", 403, {});
+    } }).catch(() => {});
+    expect(check()).toBe(30_000);
+    queryClient.setQueryData(queryKeys.issues.detail(ref), createIssue());
+    expect(check()).toBe(false);
+  });
+
+  it("reads core through both aliases without requesting full detail", async () => {
+    const issue = createIssue();
+    vi.mocked(issuesApi.getCore).mockResolvedValue(issue);
+
+    for (const ref of [issue.id, issue.identifier!]) {
+      const signal = new AbortController().signal;
+      const options = getIssueCoreQueryOptions(queryClient, ref);
+      await options.queryFn({ signal });
+      expect(issuesApi.getCore).toHaveBeenLastCalledWith(ref, { signal });
+    }
+
+    expect(issuesApi.getCore).toHaveBeenCalledTimes(2);
+    expect(issuesApi.get).not.toHaveBeenCalled();
+  });
+
   it("seeds and resolves issue detail by both identifier and id", () => {
     const issue = createIssue();
 
@@ -160,6 +221,35 @@ describe("issueDetailCache", () => {
     expect(result).toEqual(issue);
     expect(queryClient.getQueryData(queryKeys.issues.detail(issue.identifier!))).toEqual(issue);
     expect(queryClient.getQueryData(queryKeys.issues.detail(issue.id))).toEqual(issue);
+  });
+
+  it("check-pages accepts only uncanceled reads for the active task and unchanged page state", () => {
+    const signal = new AbortController().signal;
+    const expectedData = { pages: [[{ id: "comment-1" }]] };
+    const current = (overrides: Partial<Parameters<typeof isCurrentIssueCommentPageRead>[0]> = {}) =>
+      isCurrentIssueCommentPageRead({
+        issueRef: "TST-1",
+        activeIssueRef: "TST-1",
+        signal,
+        expectedData,
+        currentData: expectedData,
+        expectedDataUpdatedAt: 10,
+        currentDataUpdatedAt: 10,
+        currentStatus: "success",
+        currentFetchStatus: "idle",
+        ...overrides,
+      });
+
+    expect(current()).toBe(true);
+    expect(current({ activeIssueRef: "TST-2" })).toBe(false);
+    expect(current({ currentData: { pages: [] } })).toBe(false);
+    expect(current({ currentDataUpdatedAt: 11 })).toBe(false);
+    expect(current({ currentStatus: "error" })).toBe(false);
+    expect(current({ currentFetchStatus: "fetching" })).toBe(false);
+
+    const controller = new AbortController();
+    controller.abort();
+    expect(current({ signal: controller.signal })).toBe(false);
   });
 });
 

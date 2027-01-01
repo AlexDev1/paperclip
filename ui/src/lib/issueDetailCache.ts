@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { InstanceExperimentalSettings, Issue, IssueComment } from "@paperclipai/shared";
+import { ApiError } from "@/api/api-error";
 import { issuesApi } from "@/api/issues";
 import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
@@ -9,9 +10,9 @@ import {
   recentIssueRunWindowQueryKey,
 } from "./issue-chat-history-queries";
 import { readFromIssueChatBootstrap, startIssueChatBootstrap } from "./issue-chat-bootstrap";
-import { isRestoredSavedRead } from "./persisted-query-cache";
+import { isConfirmedQueryRead, isRestoredSavedRead, recordManualIssueHistoryDenial } from "./persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
-import { getNextIssueCommentPageParam, ISSUE_COMMENT_PAGE_SIZE } from "@/lib/optimistic-issue-comments";
+import { getNextIssueCommentPageParam, ISSUE_COMMENT_PAGE_SIZE, loadRemainingIssueCommentPages } from "@/lib/optimistic-issue-comments";
 
 const ISSUE_DETAIL_QUERY_PREFIX = ["issues", "detail"] as const;
 export const ISSUE_DETAIL_STALE_TIME_MS = 60_000;
@@ -22,6 +23,112 @@ export const ISSUE_DETAIL_STALE_TIME_MS = 60_000;
  * later revisit still revalidates in the background.
  */
 export const ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS = 30_000;
+const ISSUE_CORE_REVALIDATION_AFTER_DETAIL_DENIAL_MS = 30_000;
+/** A page backfill may write only while its task and source query are still current. */
+export function isCurrentIssueCommentPageRead(params: {
+  issueRef: string;
+  activeIssueRef: string;
+  signal: AbortSignal;
+  expectedData: unknown;
+  currentData: unknown;
+  expectedDataUpdatedAt: number;
+  currentDataUpdatedAt: number;
+  currentStatus: string | undefined;
+  currentFetchStatus: string | undefined;
+}) {
+  return params.issueRef === params.activeIssueRef
+    && !params.signal.aborted
+    && params.expectedData === params.currentData
+    && params.expectedDataUpdatedAt === params.currentDataUpdatedAt
+    && params.currentStatus === "success"
+    && params.currentFetchStatus === "idle";
+}
+
+export async function backfillIssueCommentPages<T extends { id: string }>(params: {
+  queryClient: QueryClient;
+  issueRef: string;
+  getActiveIssueRef: () => string | undefined;
+  signal: AbortSignal;
+  refetchResult: {
+    isSuccess: boolean;
+    isError: boolean;
+    data?: { pages: ReadonlyArray<ReadonlyArray<T>>; pageParams?: ReadonlyArray<unknown> };
+  };
+  pageSize: number;
+  maxPages: number;
+  fetchPage: (afterCommentId: string, signal: AbortSignal) => Promise<ReadonlyArray<T>>;
+  commit: (data: { pages: T[][]; pageParams: Array<string | null> }) => void;
+}): Promise<boolean> {
+  const queryKey = queryKeys.issues.comments(params.issueRef);
+  if (!params.refetchResult.isSuccess || params.refetchResult.isError || !params.refetchResult.data) return false;
+  const expectedData = params.refetchResult.data;
+  const expectedDataUpdatedAt = params.queryClient.getQueryState(queryKey)?.dataUpdatedAt ?? 0;
+  const isCurrent = () => {
+    const state = params.queryClient.getQueryState(queryKey);
+    return isCurrentIssueCommentPageRead({
+      issueRef: params.issueRef,
+      activeIssueRef: params.getActiveIssueRef() ?? "",
+      signal: params.signal,
+      expectedData,
+      currentData: params.queryClient.getQueryData(queryKey),
+      expectedDataUpdatedAt,
+      currentDataUpdatedAt: state?.dataUpdatedAt ?? 0,
+      currentStatus: state?.status,
+      currentFetchStatus: state?.fetchStatus,
+    });
+  };
+  if (!isCurrent()) return false;
+
+  let loaded: { pages: T[][]; pageParams: Array<string | null> };
+  try {
+    loaded = await loadRemainingIssueCommentPages<T>({
+      pages: expectedData.pages,
+      pageParams: expectedData.pageParams as ReadonlyArray<string | null> | undefined,
+      pageSize: params.pageSize,
+      maxPages: params.maxPages,
+      fetchPage: async (afterCommentId) => {
+        if (!isCurrent()) return [];
+        try {
+          const page = await params.fetchPage(afterCommentId, params.signal);
+          return isCurrent() ? page : [];
+        } catch (error) {
+          if (params.signal.aborted) return [];
+          throw error;
+        }
+      },
+    });
+  } catch (error) {
+    if (params.signal.aborted) return false;
+    if (isCurrent() && isIssueReadAccessError(error)) {
+      recordManualIssueHistoryDenial(params.queryClient, params.issueRef, error);
+    }
+    throw error;
+  }
+
+  if (!isCurrent()) return false;
+  params.commit(loaded);
+  return true;
+}
+
+function isIssueReadAccessError(error: unknown): error is ApiError {
+  if (error instanceof ApiError) return [401, 403, 404].includes(error.status);
+  return typeof error === "object" && error !== null && "status" in error
+    && typeof error.status === "number" && [401, 403, 404].includes(error.status);
+}
+
+/** Keep the task open when either existing task projection is readable. */
+export function getIssueReadAccessError(
+  detailError: unknown,
+  coreError: unknown,
+  hasConfirmedReadableIssue: boolean,
+  hasPendingAlternativeRead = false,
+) {
+  const detailDenied = isIssueReadAccessError(detailError);
+  const coreDenied = isIssueReadAccessError(coreError);
+  if (detailDenied && coreDenied) return coreError;
+  if (!hasConfirmedReadableIssue && !hasPendingAlternativeRead) return detailDenied ? detailError : coreDenied ? coreError : undefined;
+  return undefined;
+}
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -78,6 +185,19 @@ function mergeIssueSnapshots(existing: Issue | undefined, incoming: Issue): Issu
 
 export function getIssueDetailCacheRefs(issue: Pick<Issue, "id" | "identifier">): string[] {
   return collectIssueRefs(null, issue);
+}
+
+/** Whether this client has confirmed a full or core projection in the current session. */
+export function hasConfirmedIssueProjection(
+  queryClient: QueryClient,
+  issueRef: string | null | undefined,
+  issue?: Pick<Issue, "id" | "identifier"> | null,
+): boolean {
+  return collectIssueRefs(issueRef, issue).some(ref => {
+    const detailKey = queryKeys.issues.detail(ref);
+    return isConfirmedQueryRead(queryClient, detailKey)
+      || isConfirmedQueryRead(queryClient, [...detailKey, "core"]);
+  });
 }
 
 export function getCachedIssueDetail(
@@ -159,6 +279,14 @@ export function seedIssueDetailProjections(
 export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: string) {
   return {
     queryKey: [...queryKeys.issues.detail(issueRef), "core"] as const,
+    // Once the richer projection is refused, keep checking the readable core
+    // projection so a later permission change can restore the complete view.
+    refetchInterval: (query: { state: { status: string } }) => {
+      const detailError = queryClient.getQueryState(queryKeys.issues.detail(issueRef))?.error;
+      return query.state.status === "success" && isIssueReadAccessError(detailError)
+        ? ISSUE_CORE_REVALIDATION_AFTER_DETAIL_DENIAL_MS
+        : false;
+    },
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const key = [...queryKeys.issues.detail(issueRef), "core"];
       const read = () => issuesApi.getCore(issueRef, { signal });
@@ -216,6 +344,24 @@ export function prefetchIssueDetail(
   });
 }
 
+/** Share the exact page reader between navigation prefetch and full history. */
+export function getIssueCommentPagesQueryOptions(issueRef: string) {
+  const queryKey = queryKeys.issues.comments(issueRef);
+  return {
+    queryKey,
+    queryFn: ({ pageParam, signal }: { pageParam: string | null; signal: AbortSignal }) =>
+      issuesApi.listComments(issueRef, {
+        order: "desc",
+        limit: ISSUE_COMMENT_PAGE_SIZE,
+        ...(pageParam ? { after: pageParam } : {}),
+      }, { signal, fresh: true }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage: IssueComment[]) =>
+      getNextIssueCommentPageParam(lastPage, ISSUE_COMMENT_PAGE_SIZE),
+    staleTime: ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS,
+  };
+}
+
 /**
  * Warm the first page of the issue-detail comment feed under the exact infinite
  * query key IssueDetail mounts, so a subsequent navigation paints comments from
@@ -224,17 +370,7 @@ export function prefetchIssueDetail(
  */
 export function prefetchIssueComments(queryClient: QueryClient, issueRef: string) {
   return queryClient.prefetchInfiniteQuery({
-    queryKey: queryKeys.issues.comments(issueRef),
-    queryFn: ({ pageParam }: { pageParam: string | null }) =>
-      issuesApi.listComments(issueRef, {
-        order: "desc",
-        limit: ISSUE_COMMENT_PAGE_SIZE,
-        ...(pageParam ? { after: pageParam } : {}),
-      }),
-    initialPageParam: null as string | null,
-    getNextPageParam: (lastPage: IssueComment[]) =>
-      getNextIssueCommentPageParam(lastPage, ISSUE_COMMENT_PAGE_SIZE),
-    staleTime: ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS,
+    ...getIssueCommentPagesQueryOptions(issueRef),
     pages: 1,
   });
 }

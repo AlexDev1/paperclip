@@ -27,12 +27,12 @@ const responses: Record<string, unknown> = {
     user: { id: "user", name: "Operator", email: "operator@example.com", image: null },
     sentryDsn: null,
   },
-  "/api/cli-auth/me": { userId: "user", isInstanceAdmin: false, companyIds: ["company"] },
+  "/api/auth/ui-capabilities": { userId: "user", isInstanceAdmin: false, companyIds: ["company"] },
 };
 const checks = [
   ["/api/health", queryKeys.health],
   ["/api/auth/get-session", queryKeys.auth.session],
-  ["/api/cli-auth/me", queryKeys.access.currentBoardAccess],
+  ["/api/auth/ui-capabilities", queryKeys.access.currentBoardAccess],
 ] as const;
 
 describe("CloudAccessGate restart recovery", () => {
@@ -112,10 +112,10 @@ describe("CloudAccessGate restart recovery", () => {
     try {
       await render();
       expect(container.querySelector("textarea")).not.toBeNull();
-      expect(callsTo("/api/cli-auth/me")).toBe(0);
+      expect(callsTo("/api/auth/ui-capabilities")).toBe(0);
       void client.invalidateQueries({ queryKey: queryKeys.access.currentBoardAccess });
       await flushReact();
-      expect(callsTo("/api/cli-auth/me")).toBe(1);
+      expect(callsTo("/api/auth/ui-capabilities")).toBe(1);
     } finally { responses["/api/auth/get-session"] = previous; }
   });
 
@@ -138,12 +138,12 @@ describe("CloudAccessGate restart recovery", () => {
       await flushReact();
       expect(container.querySelector("textarea")).toBeNull();
       expect(client.getQueryData([...queryKeys.access.currentBoardAccess, "user"])).toMatchObject({ companyIds: [] });
-      expect(callsTo("/api/cli-auth/me")).toBe(0);
+      expect(callsTo("/api/auth/ui-capabilities")).toBe(0);
 
       // An ordinary post-bootstrap grant is allowed to replace that snapshot.
       void client.invalidateQueries({ queryKey: queryKeys.access.currentBoardAccess });
       await flushReact();
-      expect(callsTo("/api/cli-auth/me")).toBe(1);
+      expect(callsTo("/api/auth/ui-capabilities")).toBe(1);
       expect(container.querySelector("textarea")).not.toBeNull();
     } finally { responses["/api/auth/get-session"] = previous; }
   });
@@ -234,6 +234,20 @@ describe("CloudAccessGate restart recovery", () => {
     expect(container.querySelector("textarea")).not.toBeNull();
   });
 
+  it("keeps local_trusted boards independent of authenticated session projections", async () => {
+    const previous = responses["/api/health"];
+    responses["/api/health"] = { status: "ok", deploymentMode: "local_trusted" };
+    try {
+      await render();
+      expect(container.querySelector("textarea")).not.toBeNull();
+      expect(callsTo("/api/auth/get-session")).toBe(0);
+      expect(callsTo("/api/auth/ui-capabilities")).toBe(0);
+      expect(callsTo("/api/cli-auth/me")).toBe(0);
+    } finally {
+      responses["/api/health"] = previous;
+    }
+  });
+
   it("preserves an open editor while health reports startup recovery", async () => {
     await render();
     const editor = container.querySelector("textarea")!;
@@ -288,7 +302,7 @@ describe("CloudAccessGate restart recovery", () => {
 
   it("fails closed for access denials even with cached access, and does not poll", async () => {
     await render();
-    failingPath = "/api/cli-auth/me";
+    failingPath = "/api/auth/ui-capabilities";
     failure = () => Response.json({ error: "Forbidden" }, { status: 403 });
     await client.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess });
     await flushReact();

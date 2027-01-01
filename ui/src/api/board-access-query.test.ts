@@ -25,6 +25,15 @@ describe("account-scoped board bootstrap", () => {
     client.clear();
   });
 
+  it.each(["authenticated", "local_trusted"] as const)("passes the explicit %s deployment mode to the capability reader", async (mode) => {
+    readAccess.mockResolvedValue({ userId: "one", isInstanceAdmin: false, companyIds: [] });
+    const options = boardAccessQueryOptions("one", undefined, 0, vi.fn(), mode);
+
+    await options.queryFn();
+
+    expect(readAccess).toHaveBeenCalledWith(mode);
+  });
+
   it("cannot reuse another account's bootstrap or cache entry", async () => {
     const client = new QueryClient();
     const first = boardAccessQueryOptions("one", bootstrap("one"), Date.now(), vi.fn());

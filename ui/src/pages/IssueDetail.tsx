@@ -177,7 +177,8 @@ import {
   shouldTrackIssueActiveRun,
 } from "../lib/issueActiveRun";
 import { prefetchIssueThread } from "../lib/issue-thread-queries";
-import { getIssueCoreQueryOptions, getIssueDetailQueryOptions } from "../lib/issueDetailCache";
+import { issueCommentCollectionHasError } from "../lib/issue-comment-window-query";
+import { backfillIssueCommentPages, getIssueCommentPagesQueryOptions, getIssueCoreQueryOptions, getIssueDetailQueryOptions, getIssueReadAccessError, hasConfirmedIssueProjection } from "../lib/issueDetailCache";
 import {
   beginIssueDetailNavigation,
   recordIssueDetailReadiness,
@@ -212,10 +213,8 @@ import {
   applyLocalQueuedIssueCommentState,
   createOptimisticIssueComment,
   flattenIssueCommentPages,
-  getNextIssueCommentPageParam,
   ISSUE_COMMENT_PAGE_SIZE,
   isQueuedIssueComment,
-  loadRemainingIssueCommentPages,
   matchesIssueRef,
   mergeIssueComments,
   removeIssueCommentFromPages,
@@ -1526,7 +1525,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const {
     data: activity,
     isPending: activityPending,
-    isError: activityError,
     refetch: refetchActivity,
   } = useQuery({
     queryKey: historyExpanded ? queryKeys.issues.activity(issueQueryRef) : recentIssueActivityQueryKey(issueQueryRef),
@@ -1553,7 +1551,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const {
     data: liveRuns,
     isFetched: liveRunsFetched,
-    isError: liveRunsError,
     refetch: refetchLiveRuns,
   } = useQuery({
     queryKey: queryKeys.issues.liveRuns(issueQueryRef),
@@ -1658,7 +1655,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const {
     data: linkedRunHistory,
     isPending: linkedRunsPending,
-    isError: linkedRunsError,
     refetch: refetchLinkedRuns,
   } = useQuery<RunForIssue[] | RecentIssueRunWindow>({
     queryKey: linkedRunsKey,
@@ -2724,15 +2720,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
             }
-            initialHistoryError={
-              initialHistoryError ||
-              activityError ||
-              (!historyExpanded && inputFacts.isError) ||
-              linkedRunsError ||
-              (conversationMode && commentRuns.isError) ||
-              liveRunsError ||
-              (activeRunQueryEnabled && activeRunError)
-            }
+            initialHistoryError={initialHistoryError}
             onRetryInitialHistory={() => {
               onRetryInitialHistory?.();
               void refetchActivity();
@@ -3487,10 +3475,23 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   useEffect(() => {
     if (issueId && historyExpanded) void prefetchIssueThread(queryClient, issueId);
   }, [issueId, historyExpanded, queryClient]);
-  const accessError = [error, coreIssueQuery.error].find((value) =>
-    value instanceof ApiError && [401, 403, 404].includes(value.status),
+  // The core read is an authorized task projection used by ordinary members.
+  // A denied richer projection must not hide it; deny the page when neither
+  // existing task read is permitted.
+  const hasConfirmedReadableIssue = hasConfirmedIssueProjection(
+    queryClient,
+    issueId,
+    queriedIssue ?? coreIssueQuery.data ?? conversation?.issue,
   );
-  const issue = accessError ? undefined : queriedIssue ?? coreIssueQuery.data ?? conversation?.issue ?? draftIssue;
+  const fullReadDenied = error instanceof ApiError && [401, 403, 404].includes(error.status);
+  const accessError = getIssueReadAccessError(
+    error,
+    coreIssueQuery.error,
+    hasConfirmedReadableIssue,
+    coreIssueQuery.isPending || coreIssueQuery.isFetching,
+  );
+  const awaitingCoreConfirmation = fullReadDenied && !hasConfirmedReadableIssue && coreIssueQuery.isFetching;
+  const issue = accessError || awaitingCoreConfirmation ? undefined : queriedIssue ?? coreIssueQuery.data ?? conversation?.issue ?? draftIssue;
   const loadingTitleOwner = issue?.id;
   const handleLoadingTitleEditingChange = useCallback((editing: boolean) => {
     if (!loadingTitleOwner) return;
@@ -3556,17 +3557,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     fetchNextPage: fetchOlderComments,
     refetch: refetchComments,
   } = useInfiniteQuery({
-    queryKey: queryKeys.issues.comments(issueId!),
-    queryFn: ({ pageParam }) =>
-      issuesApi.listComments(issueId!, {
-        order: "desc",
-        limit: ISSUE_COMMENT_PAGE_SIZE,
-        ...(pageParam ? { after: pageParam } : {}),
-      }),
+    ...getIssueCommentPagesQueryOptions(issueId!),
     enabled: !!issueId && historyExpanded,
-    initialPageParam: null as string | null,
-    getNextPageParam: (lastPage) =>
-      getNextIssueCommentPageParam(lastPage, ISSUE_COMMENT_PAGE_SIZE),
     placeholderData: keepPreviousDataForSameQueryTail<
       InfiniteData<IssueComment[], string | null>
     >(issueId ?? "pending"),
@@ -3692,7 +3684,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const {
     data: attachments,
     isLoading: attachmentsLoading,
-    isError: attachmentsError,
     refetch: refetchAttachments,
   } = useQuery({
     queryKey: queryKeys.issues.attachments(issueId!),
@@ -3706,7 +3697,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const {
     data: workProducts,
     isLoading: workProductsLoading,
-    isError: workProductsError,
     refetch: refetchWorkProducts,
   } = useIssueWorkProducts(issueId);
   useEffect(() => {
@@ -7160,8 +7150,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   const attachmentsInitialLoading =
     attachmentsLoading && attachments === undefined;
-  const loadOlderComments = useCallback(() => paginatedConversation
-    ? earlierChatComments.load() : fetchOlderComments(), [paginatedConversation, earlierChatComments.load, fetchOlderComments]);
+  const activeCommentPageIssueRef = useRef(issueId);
+  activeCommentPageIssueRef.current = issueId;
+  const commentPageBackfillController = useRef<AbortController | null>(null);
+  useEffect(() => () => commentPageBackfillController.current?.abort(), [issueId]);
+  const loadOlderComments = useCallback(() => {
+    if (!paginatedConversation) return fetchOlderComments();
+    return earlierChatComments.isRefetchError
+      ? earlierChatComments.refetch()
+      : earlierChatComments.load();
+  }, [paginatedConversation, earlierChatComments.isRefetchError, earlierChatComments.refetch, earlierChatComments.load, fetchOlderComments]);
   const refetchLatestComments = useCallback(async () => {
     // Submission reconciliation needs the current admission receipt as well as comments.
     void refetchIssueDetail();
@@ -7169,28 +7167,42 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       await recentComments.refetch();
       return;
     }
+    commentPageBackfillController.current?.abort();
+    const controller = new AbortController();
+    commentPageBackfillController.current = controller;
+    const clearBackfillController = () => {
+      if (commentPageBackfillController.current === controller) {
+        commentPageBackfillController.current = null;
+      }
+    };
     // Refetch page 0 first so comments that arrived after initial load are
     // visible, then load every remaining older page. The chat thread is
     // paginated and virtualized, so "latest" must be resolved against the
     // complete comment set rather than the current loaded window.
     const refreshed = await refetchComments();
-    const loaded = await loadRemainingIssueCommentPages<IssueComment>({
-      pages: refreshed.data?.pages,
-      pageParams: refreshed.data?.pageParams as
-        Array<string | null> | undefined,
+    const commentsQueryKey = queryKeys.issues.comments(issueId!);
+    const committed = await backfillIssueCommentPages<IssueComment>({
+      queryClient,
+      issueRef: issueId!,
+      getActiveIssueRef: () => activeCommentPageIssueRef.current,
+      signal: controller.signal,
+      refetchResult: refreshed,
       pageSize: ISSUE_COMMENT_PAGE_SIZE,
       maxPages: JUMP_TO_LATEST_MAX_COMMENT_PAGES,
-      fetchPage: (afterCommentId) =>
-        issuesApi.listComments(issueId!, {
-          order: "desc",
-          limit: ISSUE_COMMENT_PAGE_SIZE,
-          after: afterCommentId,
-        }),
+      fetchPage: (afterCommentId, signal) => issuesApi.listComments(issueId!, {
+        order: "desc",
+        limit: ISSUE_COMMENT_PAGE_SIZE,
+        after: afterCommentId,
+      }, { signal, fresh: true }),
+      commit: loaded => queryClient.setQueryData<InfiniteData<IssueComment[], string | null>>(
+        commentsQueryKey,
+        loaded,
+      ),
     });
-    queryClient.setQueryData<InfiniteData<IssueComment[], string | null>>(
-      queryKeys.issues.comments(issueId!),
-      loaded,
-    );
+    if (!committed) {
+      clearBackfillController();
+      return;
+    }
     await new Promise<void>((resolve) => {
       if (typeof window === "undefined") {
         resolve();
@@ -7198,6 +7210,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       window.requestAnimationFrame(() => resolve());
     });
+    clearBackfillController();
   }, [issueId, queryClient, refetchIssueDetail, refetchComments, paginatedConversation, recentComments.refetch]);
   useEffect(() => {
     if (
@@ -7731,6 +7744,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // banner explains the outage); the skeleton covers an outage before the
   // first load; only a real failure replaces the pane.
   if (
+    awaitingCoreConfirmation ||
     (!issue && !accessError && (isLoading || coreIssueQuery.isPending || coreIssueView.kind === "reconnecting")) ||
     (issueView.kind === "reconnecting" && (!issue || (isPlaceholderData && !coreIssueQuery.data)))
   )
@@ -9072,12 +9086,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     attachmentsLoading ||
                     workProductsLoading
                   }
-                  initialHistoryError={
-                    (historyExpanded ? commentsError : recentComments.isError || linkedComment.isError) ||
-                    interactionsError ||
-                    attachmentsError ||
-                    workProductsError
-                  }
+                  // A linked-comment lookup is independent of the readable
+                  // recent/page collection. Its denial must not mark history
+                  // unavailable or hide rows already loaded from that collection.
+                  initialHistoryError={issueCommentCollectionHasError(historyExpanded, commentsError, recentComments.isError)}
                   onRetryInitialHistory={() => {
                     void (historyExpanded ? refetchComments() : recentComments.refetch());
                     if (linkedCommentId && !historyExpanded) void linkedComment.refetch();
@@ -9171,9 +9183,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       ? "Agent Chat is disabled in Experimental settings."
                       : cloudTrial.llmBlocked
                         ? "Connect a model provider to send messages."
-                        : treeControlStateError
-                          ? "Couldn’t check whether this task is paused. Refresh to try again."
-                          : null
+                        // Comment authorization is enforced by the comment endpoint, independently of pause-state reads.
+                        : null
                   }
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}

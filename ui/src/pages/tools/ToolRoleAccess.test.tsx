@@ -4,13 +4,23 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CurrentBoardAccess } from "@/api/access";
+import { accessApi } from "@/api/access";
 import { AdvancedToolsRoute } from "./AdvancedToolsRoute";
 import { ToolsAdminGate } from "./profiles/ToolsAdminGate";
 
-const accessState = vi.hoisted(() => ({ data: undefined as CurrentBoardAccess | undefined }));
+const accessState = vi.hoisted(() => ({
+  data: undefined as CurrentBoardAccess | undefined,
+  deploymentMode: "local_trusted" as "authenticated" | "local_trusted",
+  queryOptions: [] as Array<Record<string, any>>,
+}));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ data: accessState.data, isLoading: false }),
+  useQuery: (options: Record<string, any>) => {
+    accessState.queryOptions.push(options);
+    return options.queryKey?.[0] === "health"
+      ? { data: { deploymentMode: accessState.deploymentMode }, isLoading: false, isSuccess: true }
+      : { data: accessState.data, isLoading: false, isSuccess: true };
+  },
 }));
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
@@ -46,11 +56,15 @@ describe.each([
     document.body.appendChild(container);
     root = createRoot(container);
     accessState.data = undefined;
+    accessState.deploymentMode = "local_trusted";
+    accessState.queryOptions = [];
+    vi.spyOn(accessApi, "getCurrentBoardAccess").mockResolvedValue(snapshot("operator"));
   });
 
   afterEach(() => {
     flushSync(() => root.unmount());
     container.remove();
+    vi.restoreAllMocks();
   });
 
   function render(access: CurrentBoardAccess | undefined) {
@@ -69,6 +83,20 @@ describe.each([
     render({ ...snapshot("viewer"), memberships: [], isInstanceAdmin: true });
     expect(container.textContent).toContain(editorText);
   });
+
+  if (_label === "advanced tool setup") {
+    it.each(["authenticated", "local_trusted"] as const)(
+      "loads Advanced Tools access using the %s capability projection",
+      async (deploymentMode) => {
+        accessState.deploymentMode = deploymentMode;
+        render(snapshot("operator"));
+        const boardAccessQuery = accessState.queryOptions[1]!;
+        await boardAccessQuery.queryFn();
+        expect(accessApi.getCurrentBoardAccess).toHaveBeenCalledWith(deploymentMode);
+        expect(container.textContent).toContain("Advanced tool setup");
+      },
+    );
+  }
 
   it("rejects viewers, inactive memberships, and members of another company", () => {
     render(snapshot("viewer"));

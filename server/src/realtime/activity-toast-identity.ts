@@ -5,6 +5,7 @@ import { logger } from "../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { redactActivityDetails } from "../services/activity-log.js";
 import { activityToastDetails } from "./activity-toast-details.js";
+import { safeRealtimeDiagnostics } from "./safe-realtime-diagnostics.js";
 
 const TOAST_ACTIONS = new Set(["issue.created", "issue.updated", "issue.comment_added"]);
 
@@ -29,8 +30,8 @@ export async function activityToastIdentity(
         eq(issueComments.id, details.commentId), isNull(issueComments.deletedAt),
       )).limit(1);
       return { ...actorIdentity, commentInputId: comment?.id };
-    } catch (err) {
-      logger.warn({ err, companyId, issueId }, "steered comment identity lookup failed");
+    } catch {
+      logger.warn(safeRealtimeDiagnostics("activity_toast_identity", "steered_comment_identity_lookup_failed", { companyId, issueId }), "steered comment identity lookup failed");
       return actorIdentity;
     }
   }
@@ -62,8 +63,8 @@ export async function activityToastIdentity(
                "reopened", "reopenedFrom", "_previous"].includes(key))
              && Object.keys(details._previous ?? {}).every(key => key === "title" || key === "status");
       }
-    } catch (err) {
-      logger.warn({ err, companyId, issueId }, "task toast identifier lookup failed");
+    } catch {
+      logger.warn(safeRealtimeDiagnostics("activity_toast_identity", "task_toast_identifier_lookup_failed", { companyId, issueId }), "task toast identifier lookup failed");
     }
   }
   let notificationDetails = activityToastDetails(payload.action, { ...details, bodySnippet: undefined });
@@ -81,8 +82,8 @@ export async function activityToastIdentity(
       // secret registry here. A failed body check never hides the task name.
       const registeredSafe = bodySnippet
         ? await createRunSecretRedactionRegistry(db).redactForIssueNotification(companyId, issueId, { bodySnippet })
-          .catch((err) => {
-            logger.warn({ err, companyId, issueId }, "task notification content redaction failed");
+          .catch(() => {
+            logger.warn(safeRealtimeDiagnostics("activity_toast_identity", "notification_content_redaction_failed", { companyId, issueId }), "task notification content redaction failed");
             return {};
           })
         : {};
@@ -91,9 +92,9 @@ export async function activityToastIdentity(
         issueTitle = typeof safe?.issueTitle === "string" ? safe.issueTitle : null;
         notificationDetails = activityToastDetails(payload.action, { ...details, bodySnippet: safe?.bodySnippet });
       }
-    } catch (err) {
+    } catch {
       issueTitle = null;
-      logger.warn({ err, companyId, issueId }, "task notification content redaction failed");
+      logger.warn(safeRealtimeDiagnostics("activity_toast_identity", "notification_content_redaction_failed", { companyId, issueId }), "task notification content redaction failed");
     }
   }
   const identity = { ...actorIdentity, ...(issueId ? {

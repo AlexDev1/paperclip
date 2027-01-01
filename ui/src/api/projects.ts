@@ -8,7 +8,7 @@ import type {
   WorkspaceOperation,
   WorkspaceRuntimeControlTarget,
 } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 import { sanitizeWorkspaceRuntimeControlTarget } from "./workspace-runtime-control";
 
 function withCompanyScope(path: string, companyId?: string) {
@@ -27,13 +27,16 @@ export const projectsApi = {
   setGitAuthorization: (id: string, grantId: string | null) => api.put<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization"), { grantId }),
   repositoryOptions: (companyId: string) => api.get<ProjectRepositoryOptions>(`/companies/${companyId}/project-repositories`),
   setRepositories: (id: string, repositoryIds: string[]) => api.put<Project>(projectPath(id, undefined, "/repositories"), { repositoryIds }),
-  list: (companyId: string, opts: { includeArchived?: boolean } = {}) => {
+  list: (companyId: string, opts: { includeArchived?: boolean } & RequestOptions = {}) => {
     const params = new URLSearchParams();
     if (opts.includeArchived) params.set("includeArchived", "true");
     const query = params.toString();
-    return api.get<Project[]>("/companies/" + encodeURIComponent(companyId) + "/projects" + (query ? "?" + query : ""));
+    return api.get<Project[]>(
+      "/companies/" + encodeURIComponent(companyId) + "/projects" + (query ? "?" + query : ""),
+      opts,
+    );
   },
-  get: (id: string, companyId?: string) => api.get<Project>(projectPath(id, companyId)),
+  get: (id: string, companyId?: string, options?: RequestOptions) => api.get<Project>(projectPath(id, companyId), options),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Project>(`/companies/${companyId}/projects`, data),
   update: (id: string, data: Record<string, unknown>, companyId?: string) =>

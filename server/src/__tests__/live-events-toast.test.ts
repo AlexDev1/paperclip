@@ -4,6 +4,7 @@ import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { authSessions } from "@paperclipai/db";
 import { activityToastIdentity } from "../realtime/activity-toast-identity.js";
+import { logger } from "../middleware/logger.js";
 import { WebSocket } from "ws";
 import { describe, expect, it, vi } from "vitest";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
@@ -27,6 +28,8 @@ function database(
   onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {},
   conversationAgentId: string | null = null,
   session?: { id: string; userId: string; expiresAt: Date; active: boolean },
+  onSessionQuery?: () => Promise<void>,
+  onMembershipQuery?: () => Promise<void>,
 ) {
   return { select: (fields: Record<string, unknown> = {}) => {
     let table = "";
@@ -35,10 +38,17 @@ function database(
       innerJoin: (_table: unknown, condition: SQL) => { onPredicate("join", condition); return query; },
       where: (condition: SQL) => { onPredicate("where", condition); return query; },
       orderBy: () => query,
-      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(table === "instance_settings"
-        ? [{ id: "settings", general: { censorUsernameInLogs: false }, experimental: {} }]
-        : table === "company_memberships" && session ? [{ companyId: "company" }]
-        : table === getTableName(authSessions) && session?.active && session.expiresAt.getTime() > Date.now() ? [{ id: session.id }] : []).then(resolve),
+      then: (resolve: (rows: unknown[]) => unknown) => {
+        const rows = table === "instance_settings"
+          ? [{ id: "settings", general: { censorUsernameInLogs: false }, experimental: {} }]
+          : table === "company_memberships" && session ? [{ companyId: "company" }]
+          : table === getTableName(authSessions) && session?.active && session.expiresAt.getTime() > Date.now() ? [{ id: session.id, expiresAt: session.expiresAt }] : [];
+        const beforeResolve = table === getTableName(authSessions) ? onSessionQuery
+          : table === "company_memberships" ? onMembershipQuery
+          : undefined;
+        const result = beforeResolve ? beforeResolve().then(() => rows) : Promise.resolve(rows);
+        return result.then(resolve);
+      },
       limit: async () => {
         if (table === getTableName(authSessions)) return session?.active && session.expiresAt.getTime() > Date.now() ? [{ id: session.id }] : [];
         if (table === "issues") return [{ id: "task", identifier: "PAP-1234", title: "Fix task notifications", conversationAgentId }];
@@ -52,6 +62,22 @@ function database(
   } };
 }
 describe("authenticated activity notifications", () => {
+  it("does not serialize activity lookup error messages or fields", async () => {
+    const secret = "activity-identity-secret-fixture";
+    const warning = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      await activityToastIdentity(database(() => {
+        throw Object.assign(new Error(secret), { name: secret, code: secret });
+      }) as never, "company", { action: "issue.updated", entityType: "issue", entityId: "task" });
+
+      const serialized = JSON.stringify(warning.mock.calls);
+      expect(serialized).not.toContain(secret);
+      expect(serialized).toContain("task toast identifier lookup failed");
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it.each(["revoked", "expired"] as const)("closes an open session socket and rejects a new upgrade when the session is %s", async outcome => {
     const session = { id: "session-1", userId: "viewer", expiresAt: new Date(Date.now() + 60_000), active: true };
     const server = createServer();
@@ -82,6 +108,243 @@ describe("authenticated activity notifications", () => {
     } finally {
       socket.terminate();
       await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it.each(["revoked", "expired"] as const)("rejects a browser upgrade when its session is %s during the async permission lookup", async outcome => {
+    const session = { id: "session-1", userId: "viewer", expiresAt: new Date(Date.now() + 60_000), active: true };
+    let release!: () => void, entered!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database(() => {}, null, session, undefined, async () => {
+      entered();
+      await pending;
+    }) as never, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => ({ session: { id: session.id, userId: session.userId }, user: { id: session.userId } }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    const upgrade = Promise.race([
+      once(socket, "unexpected-response").then(([, httpResponse]) => ({ statusCode: httpResponse.statusCode, httpResponse })),
+      once(socket, "open").then(() => ({ accepted: true as const })),
+    ]);
+    try {
+      await started;
+      if (outcome === "revoked") session.active = false;
+      else session.expiresAt = new Date(Date.now() - 1);
+      release();
+      const result = await upgrade;
+      expect(result).toMatchObject({ statusCode: 403 });
+      if ("httpResponse" in result) result.httpResponse.destroy();
+    } finally {
+      release();
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("rejects a revoked browser session before reading event visibility", async () => {
+    vi.useFakeTimers();
+    const session = { id: "session-1", userId: "viewer", expiresAt: new Date(Date.now() + 60_000), active: true };
+    const db = database(undefined, null, session);
+    const select = db.select;
+    let membershipReads = 0;
+    db.select = (fields = {}) => {
+      const query = select(fields);
+      const from = query.from;
+      query.from = table => {
+        if (getTableName(table) === "company_memberships") membershipReads += 1;
+        return from(table);
+      };
+      return query;
+    };
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, db as never, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => ({ session: { id: session.id, userId: session.userId }, user: { id: session.userId } }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    const messages: string[] = [];
+    socket.on("message", data => messages.push(data.toString()));
+    try {
+      await once(socket, "open");
+      const membershipReadsAtOpen = membershipReads;
+      const closed = once(socket, "close");
+      session.active = false;
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "issue.updated", entityType: "issue", entityId: "visible", actorType: "system",
+      } });
+      const [code] = await closed;
+      expect(code).toBe(1008);
+      expect(membershipReads).toBe(membershipReadsAtOpen);
+      expect(messages).toEqual([]);
+    } finally {
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes once when concurrent event and resync session checks fail", async () => {
+    let sessionReads = 0, invalidate!: () => void;
+    const session = { id: "session-1", userId: "viewer", expiresAt: new Date(Date.now() + 60_000), active: true };
+    const onSessionQuery = async () => {
+      sessionReads += 1;
+    };
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, database(() => {}, null, session, onSessionQuery) as never, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => ({ session: { id: session.id, userId: session.userId }, user: { id: session.userId } }),
+      subscribeInvalidation: (_companyId, callback) => { invalidate = callback; return () => {}; },
+    });
+    let peer: WebSocket | undefined;
+    wss.on("connection", socket => { peer = socket as unknown as WebSocket; });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    const messages: string[] = [];
+    socket.on("message", data => messages.push(data.toString()));
+    try {
+      await once(socket, "open");
+      expect(peer).toBeDefined();
+      server.emit("close");
+      expect(sessionReads).toBe(2);
+      const normalDelivery = once(socket, "message");
+      publishLiveEvent({ companyId: "company", type: "agent.status", payload: { agentId: "agent", status: "running" } });
+      expect(JSON.parse((await normalDelivery)[0].toString()).type).toBe("agent.status");
+      expect(sessionReads).toBe(4);
+      const subscribed = once(socket, "message");
+      socket.send(JSON.stringify({ type: "live.interests", revision: 1, version: 1, runIds: [] }));
+      expect(JSON.parse((await subscribed)[0].toString()).type).toBe("live.subscribed");
+      expect(sessionReads).toBe(5);
+      messages.length = 0;
+      const close = vi.spyOn(peer!, "close");
+      const closed = once(socket, "close");
+      session.active = false;
+      publishLiveEvent({ companyId: "company", type: "agent.status", payload: { agentId: "agent", status: "running" } });
+      invalidate();
+      const [code, reason] = await closed;
+      expect(code).toBe(1008);
+      expect(reason.toString()).toBe("session expired or revoked");
+      const applicationCloseCalls = close.mock.calls.filter(([, closeReason]) => typeof closeReason === "string");
+      expect(applicationCloseCalls).toEqual([[1008, "session expired or revoked"]]);
+      expect(messages).toEqual([]);
+    } finally {
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("does not send an event when the browser session expires during final send validation", async () => {
+    vi.useFakeTimers();
+    const session = { id: "session-1", userId: "viewer", expiresAt: new Date(Date.now() + 60_000), active: true };
+    let countEventValidation = false, eventValidationCalls = 0, release!: () => void, entered!: () => void;
+    const order: string[] = [];
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const onSessionQuery = async () => {
+      if (!countEventValidation) return;
+      eventValidationCalls += 1;
+      order.push(eventValidationCalls === 1 ? "early-session-check" : "final-session-check");
+      if (eventValidationCalls === 2) {
+        entered();
+        await pending;
+      }
+    };
+    const db = database(() => {}, null, session, onSessionQuery);
+    const select = db.select;
+    db.select = (fields = {}) => {
+      const query = select(fields);
+      const from = query.from;
+      query.from = table => {
+        if (countEventValidation && getTableName(table) !== getTableName(authSessions) && !order.includes("visibility")) {
+          order.push("visibility");
+        }
+        return from(table);
+      };
+      return query;
+    };
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db as never, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => ({ session: { id: session.id, userId: session.userId }, user: { id: session.userId } }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    const messages: string[] = [];
+    socket.on("message", data => messages.push(data.toString()));
+    const closed = once(socket, "close");
+    const toastMock = vi.mocked(taskToastEligible);
+    const previousToastImplementation = toastMock.getMockImplementation();
+    try {
+      await once(socket, "open");
+      toastMock.mockImplementationOnce(async () => { order.push("decorate"); return false; });
+      countEventValidation = true;
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "issue.updated", entityType: "issue", entityId: "visible", actorType: "system",
+      } });
+      await started;
+      expect(eventValidationCalls).toBe(2);
+      expect(order).toEqual(["early-session-check", "visibility", "decorate", "final-session-check"]);
+      vi.setSystemTime(session.expiresAt.getTime() + 1);
+      release();
+      const [code] = await closed;
+      expect(code).toBe(1008);
+      expect(eventValidationCalls).toBe(2);
+      expect(messages).toEqual([]);
+    } finally {
+      release();
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      toastMock.mockReset();
+      toastMock.mockImplementation(previousToastImplementation ?? (async () => false));
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not overlap session revalidation queries while the database is slow", async () => {
+    vi.useFakeTimers();
+    const session = { id: "session-1", userId: "viewer", expiresAt: new Date(Date.now() + 60_000), active: true };
+    let release!: () => void, entered!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    let calls = 0, active = 0, maxActive = 0;
+    const onSessionQuery = async () => {
+      calls += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (calls === 3) { entered(); await pending; }
+      } finally { active -= 1; }
+    };
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, database(() => {}, null, session, onSessionQuery) as never, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => ({ session: { id: session.id, userId: session.userId }, user: { id: session.userId } }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    try {
+      await once(socket, "open");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await started;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toBe(3);
+      expect(maxActive).toBe(1);
+      expect(active).toBe(1);
+    } finally {
+      release();
+      socket.terminate();
+      wss.close();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      vi.useRealTimers();
     }
   });
 

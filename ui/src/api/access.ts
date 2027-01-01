@@ -1,5 +1,6 @@
-import type { AgentAdapterType, JoinRequest, PermissionKey } from "@paperclipai/shared";
+import type { AgentAdapterType, DeploymentMode, JoinRequest, PermissionKey } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
+import { healthApi } from "./health";
 
 export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
 
@@ -416,6 +417,8 @@ export const accessApi = {
   setUserCompanyAccess: (userId: string, companyIds: string[]) =>
     api.put<UserCompanyAccessResponse>(`/admin/users/${userId}/company-access`, { companyIds }),
 
-  getCurrentBoardAccess: () =>
-    api.get<CurrentBoardAccess>("/cli-auth/me"),
+  getCurrentBoardAccess: async (deploymentMode?: DeploymentMode) => {
+    const mode = deploymentMode ?? (await healthApi.get()).deploymentMode ?? "local_trusted";
+    return api.get<CurrentBoardAccess>(mode === "authenticated" ? "/auth/ui-capabilities" : "/cli-auth/me");
+  },
 };

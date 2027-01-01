@@ -4,6 +4,7 @@ import { Link } from "@/lib/router";
 import { accessApi } from "@/api/access";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
+import { healthApi } from "@/api/health";
 import { useCompany } from "@/context/CompanyContext";
 import { ToolsAccess } from "./ToolsAccess";
 
@@ -19,14 +20,29 @@ import { ToolsAccess } from "./ToolsAccess";
  */
 export function AdvancedToolsRoute() {
   const { selectedCompanyId } = useCompany();
+  const health = useQuery({ queryKey: queryKeys.health, queryFn: healthApi.get });
+  const healthView = useQueryView(health);
   const boardAccess = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
+    queryFn: () => accessApi.getCurrentBoardAccess(health.data!.deploymentMode ?? "local_trusted"),
+    enabled: health.isSuccess,
   });
   const view = useQueryView(boardAccess);
 
-  if (boardAccess.isLoading || view.kind === "reconnecting") {
+  if (health.isLoading || healthView.kind === "reconnecting" || boardAccess.isLoading || view.kind === "reconnecting") {
     return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Loading…</div>;
+  }
+  if (healthView.kind === "error") {
+    return (
+      <div className="mx-auto max-w-xl py-10">
+        <QueryErrorState
+          error={health.error}
+          action="check your access"
+          onRetry={healthView.retry}
+          retrying={healthView.isFetching}
+        />
+      </div>
+    );
   }
   if (view.kind === "error" && view.errorKind !== "forbidden") {
     return (

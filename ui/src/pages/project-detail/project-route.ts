@@ -1,9 +1,47 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { NavigateFunction } from "@/lib/router";
+import { isUuidLike, normalizeProjectUrlKey } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { projectRouteRef } from "@/lib/utils";
+import type { QueryViewKind } from "@/components/QueryView";
 
-type RoutableProject = { id: string; urlKey?: string | null; name?: string | null };
+type RoutableProject = { id: string; companyId?: string; urlKey?: string | null; name?: string | null };
+
+export function decodeProjectRouteSegment(segment: string | undefined): string | undefined {
+  if (!segment) return segment;
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+/** Normalize UUID route refs before they are used for cache and detail identity. */
+export function normalizeProjectRouteRef(routeRef: string): string {
+  return isUuidLike(routeRef) ? routeRef.toLowerCase() : routeRef;
+}
+
+/** Return the route suffix when the pathname points at this project ref. */
+export function resolveProjectRouteTail(pathname: string, routeProjectRef: string): string[] {
+  const segments = pathname.split("/").filter(Boolean);
+  const projectsIdx = segments.indexOf("projects");
+  const pathProjectRef = decodeProjectRouteSegment(segments[projectsIdx + 1]) ?? "";
+  if (projectsIdx === -1 || normalizeProjectRouteRef(pathProjectRef) !== normalizeProjectRouteRef(routeProjectRef)) return [];
+  return segments.slice(projectsIdx + 2);
+}
+
+export function isProjectDirectoryLookupPending(kind: QueryViewKind): boolean {
+  return kind === "loading" || kind === "reconnecting";
+}
+
+/** Resolve a short project URL against the project list already scoped to one company. */
+export function resolveProjectIdFromRoute(routeRef: string, projects: RoutableProject[]): string | null {
+  if (isUuidLike(routeRef)) return routeRef.toLowerCase();
+  const normalizedRouteRef = normalizeProjectUrlKey(routeRef);
+  if (!normalizedRouteRef) return null;
+  const matches = projects.filter((project) => normalizeProjectUrlKey(projectRouteRef(project)) === normalizedRouteRef);
+  return matches.length === 1 ? matches[0]!.id : null;
+}
 
 /**
  * Project detail URLs use a name-derived key, so a rename can invalidate the
@@ -13,7 +51,7 @@ type RoutableProject = { id: string; urlKey?: string | null; name?: string | nul
  * keeping the current tab path and query string. UUID routes keep resolving
  * after a rename, so they are left alone. Returns true when a redirect happened.
  */
-export function syncProjectRouteAfterRename<T extends RoutableProject>(
+export async function syncProjectRouteAfterRename<T extends RoutableProject>(
   queryClient: QueryClient,
   navigate: NavigateFunction,
   options: {
@@ -22,22 +60,37 @@ export function syncProjectRouteAfterRename<T extends RoutableProject>(
     pathname: string;
     search: string;
     updated: T;
+    /** Rechecked after cache work so an old page cannot navigate a newer route. */
+    canSyncRoute?: () => boolean;
+    onRouteResolved?: (companyId: string | null, routeRef: string) => void;
   },
-): boolean {
-  const { routeProjectRef, lookupCompanyId, pathname, search, updated } = options;
+): Promise<boolean> {
+  const { routeProjectRef, lookupCompanyId, pathname, search, updated, onRouteResolved } = options;
   const nextRef = projectRouteRef(updated);
   if (!routeProjectRef || routeProjectRef === updated.id || routeProjectRef === nextRef) return false;
 
-  const segments = pathname.split("/").filter(Boolean);
-  const projectsIdx = segments.indexOf("projects");
-  const tail = projectsIdx !== -1 && segments[projectsIdx + 1] === routeProjectRef
-    ? segments.slice(projectsIdx + 2)
-    : [];
+  const tail = resolveProjectRouteTail(pathname, routeProjectRef);
 
-  queryClient.setQueryData([...queryKeys.projects.detail(nextRef), lookupCompanyId ?? null], updated);
+  const companyId = updated.companyId ?? lookupCompanyId;
+  if (companyId) {
+    await queryClient.cancelQueries({
+      queryKey: queryKeys.projects.list(companyId, { includeArchived: true }),
+      exact: true,
+    });
+    queryClient.setQueryData<T[]>(queryKeys.projects.list(companyId, { includeArchived: true }), (projects) => {
+      if (!projects) return projects;
+      const index = projects.findIndex((project) => project.id === updated.id);
+      if (index === -1) return [...projects, updated];
+      return projects.map((project) => project.id === updated.id ? updated : project);
+    });
+  }
+  queryClient.setQueryData([...queryKeys.projects.detail(updated.id), companyId ?? null], updated);
+  queryClient.setQueryData([...queryKeys.projects.detail(nextRef), companyId ?? null], updated);
   queryClient.removeQueries({ queryKey: queryKeys.projects.detail(routeProjectRef) });
+  if (options.canSyncRoute && !options.canSyncRoute()) return false;
   const tailPath = tail.length > 0 ? `/${tail.join("/")}` : "";
   navigate(`/projects/${nextRef}${tailPath}${search}`, { replace: true });
+  onRouteResolved?.(companyId ?? null, nextRef);
   return true;
 }
 

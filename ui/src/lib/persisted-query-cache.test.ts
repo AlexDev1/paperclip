@@ -1,4 +1,4 @@
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { hashKey, QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, detachInflightGets } from "@/api/client";
@@ -8,7 +8,7 @@ import { queryKeys } from "./queryKeys";
 import { mineRevealSourcesQueryKey } from "./inbox-mine-reveal-sources";
 import { readComposerRunSettings } from "../components/task-chat/composer-run-settings";
 import { agentConnection, agentDefaultModel } from "./bulk-agent-settings";
-import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, startPersistedQueryCache } from "./persisted-query-cache";
+import { captureHistoryStart, clearPersistedQueryCache, isRestoredSavedRead, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, readHistoryGuard, startPersistedQueryCache } from "./persisted-query-cache";
 
 const auth = vi.hoisted(() => ({ getSession: vi.fn() }));
 vi.mock("@/api/auth", () => ({ authApi: auth }));
@@ -39,6 +39,1144 @@ function seed(client: QueryClient, userId = "alice", companyId = "company-one") 
 afterEach(() => { for (const dispose of handles.splice(0)) dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
 
 describe("persisted read cache", () => {
+  it("does not let a late successful detail read clear a newer refusal", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Saved task" });
+    const key = [...queryKeys.issues.comments("TST-1"), "recent"] as const;
+    let resolveRead!: (value: { id: string; identifier: string; companyId: string; title: string }) => void;
+    const pending = first.client.fetchQuery({ queryKey: key, staleTime: 0,
+      queryFn: () => new Promise(resolve => { resolveRead = resolve; }) });
+    await Promise.resolve();
+    await first.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    resolveRead({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "late" });
+    await pending.catch(() => {});
+    const stamp = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], stamp)).toMatchObject({ denied: true, order: "after" });
+  });
+
+  it("tracks refusal order independently of Query GC and invalidates stamps on clear", async () => {
+    const first = setup(); seed(first.client);
+    const before = captureHistoryStart(first.client)!;
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Saved task" });
+    const key = [...queryKeys.issues.comments("task-one"), "recent"] as const;
+    await first.client.fetchQuery({ queryKey: key, queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    first.client.removeQueries({ queryKey: key });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], before)).toMatchObject({ sameSession: true, denied: true, order: "beforeOrEqual" });
+    const after = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], after).order).toBe("after");
+    clearPersistedQueryCache(first.client);
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], after)).toMatchObject({ sameSession: false, denied: true, order: "unknown" });
+  });
+  it("clears only the ref confirmed by a later standalone history read", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one" });
+    const pages = queryKeys.issues.comments("task-one");
+    const recent = [...queryKeys.issues.comments("TST-1"), "recent"] as const;
+    const old = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: pages, queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    const before = captureHistoryStart(first.client)!;
+    const deniedState = (stamp: ReturnType<typeof captureHistoryStart>) => [
+      readHistoryGuard(first.client, "company-one", ["task-one"], stamp).denied,
+      readHistoryGuard(first.client, "company-one", ["TST-1"], stamp).denied,
+      readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], stamp).denied,
+    ].map(Number).join("");
+    expect(deniedState(before)).toBe("111");
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toBeUndefined();
+    expect(first.client.getQueryData(queryKeys.issues.detail("task-one"))).toBeUndefined();
+    first.client.removeQueries({ queryKey: queryKeys.issues.detail("task-one") });
+    expect(first.client.getQueryCache().findAll({ queryKey: queryKeys.issues.detail("task-one") })).toHaveLength(0);
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], before)).toMatchObject({ denied: true, order: "after" });
+    await first.client.fetchQuery({ queryKey: pages, staleTime: 0, queryFn: async () => [] });
+    const afterPages = captureHistoryStart(first.client)!;
+    expect(deniedState(afterPages)).toBe("011");
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], afterPages)).toMatchObject({ denied: false, order: "after" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], old).order).toBe("beforeOrEqual");
+    expect(readHistoryGuard(first.client, "company-one", ["TST-1"], afterPages)).toMatchObject({ denied: true, order: "after" });
+    await first.client.fetchQuery({ queryKey: recent, queryFn: async () => [] });
+    const afterRecent = captureHistoryStart(first.client)!;
+    expect(deniedState(afterRecent)).toBe("000");
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], afterRecent)).toMatchObject({ denied: false, order: "after" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], old).order).toBe("beforeOrEqual");
+  });
+  it("advances the history boundary on a repeated final refusal across aliases", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData([...queryKeys.issues.detail("task-one"), "core"], {
+      id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Protected task",
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-neighbor"), "core"], {
+      id: "task-neighbor", identifier: "TST-2", companyId: "company-one", title: "Neighbor",
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-other"), "core"], {
+      id: "task-other", identifier: "OTH-1", companyId: "company-two", title: "Other company",
+    });
+    const pages = queryKeys.issues.comments("task-one");
+    const recent = [...queryKeys.issues.comments("TST-1"), "recent"] as const;
+    const firstStart = captureHistoryStart(first.client)!;
+
+    await first.client.fetchQuery({ queryKey: pages, queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    const intermediate = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], intermediate))
+      .toMatchObject({ denied: true, order: "after" });
+    first.client.removeQueries({ queryKey: pages });
+    first.client.removeQueries({ queryKey: recent });
+    first.client.removeQueries({ queryKey: queryKeys.issues.detail("task-one") });
+    first.client.removeQueries({ queryKey: [...queryKeys.issues.detail("task-one"), "core"] });
+
+    await first.client.fetchQuery({ queryKey: recent, queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], intermediate))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(first.client, "company-one", ["TST-1"], intermediate))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], intermediate))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+
+    const afterSecond = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], afterSecond))
+      .toMatchObject({ denied: true, order: "after" });
+    expect(readHistoryGuard(first.client, "company-one", ["TST-1"], afterSecond))
+      .toMatchObject({ denied: true, order: "after" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], afterSecond))
+      .toMatchObject({ denied: true, order: "after" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], firstStart))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-neighbor"), "core"]))
+      .toMatchObject({ title: "Neighbor" });
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-other"), "core"]))
+      .toMatchObject({ title: "Other company" });
+  });
+  it("restores the identifier link from a saved full after detail queries are removed", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), {
+      id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Saved full",
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-neighbor"), "core"], {
+      id: "task-neighbor", identifier: "TST-2", companyId: "company-one", title: "Neighbor",
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-other"), "core"], {
+      id: "task-other", identifier: "OTH-1", companyId: "company-two", title: "Other company",
+    });
+    first.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one", name: "Example" }, { id: "company-two", name: "Other" }], unauthorized: false,
+    });
+    first.handle.flush();
+
+    const restored = setup(first.storage);
+    const detailKey = queryKeys.issues.detail("task-one");
+    expect(restored.client.getQueryData(detailKey)).toMatchObject({ identifier: "TST-1" });
+    restored.client.removeQueries({ queryKey: detailKey });
+    restored.client.removeQueries({ queryKey: [...detailKey, "core"] });
+    expect(restored.client.getQueryCache().findAll({ queryKey: detailKey })).toHaveLength(0);
+
+    const old = captureHistoryStart(restored.client)!;
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("TST-1"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    for (const refs of [["task-one"], ["TST-1"], ["task-one", "TST-1"]]) {
+      expect(readHistoryGuard(restored.client, "company-one", refs, old))
+        .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    }
+
+    await restored.client.fetchQuery({ queryKey: queryKeys.issues.comments("task-one"), queryFn: async () => [] });
+    const after = captureHistoryStart(restored.client)!;
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one"], after))
+      .toMatchObject({ denied: false, order: "after" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one"], old))
+      .toMatchObject({ denied: false, order: "beforeOrEqual" });
+    expect(readHistoryGuard(restored.client, "company-one", ["TST-1"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-neighbor"), "core"]))
+      .toMatchObject({ title: "Neighbor" });
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-other"), "core"]))
+      .toMatchObject({ title: "Other company" });
+  });
+  it("restores the identifier link from a saved core after detail queries are removed", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData([...queryKeys.issues.detail("task-one"), "core"], {
+      id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Saved core",
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-neighbor"), "core"], {
+      id: "task-neighbor", identifier: "TST-2", companyId: "company-one", title: "Neighbor",
+    });
+    first.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one", name: "Example" }, { id: "company-two", name: "Other" }], unauthorized: false,
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-other"), "core"], {
+      id: "task-other", identifier: "OTH-1", companyId: "company-two", title: "Other company",
+    });
+    first.handle.flush();
+
+    const restored = setup(first.storage);
+    const detailKey = queryKeys.issues.detail("task-one");
+    expect(restored.client.getQueryData([...detailKey, "core"])).toMatchObject({ identifier: "TST-1" });
+    expect(restored.client.getQueryData(detailKey)).toBeUndefined();
+    restored.client.removeQueries({ queryKey: detailKey });
+    restored.client.removeQueries({ queryKey: [...detailKey, "core"] });
+    expect(restored.client.getQueryCache().findAll({ queryKey: detailKey })).toHaveLength(0);
+
+    const old = captureHistoryStart(restored.client)!;
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("TST-1"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    const before = captureHistoryStart(restored.client)!;
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(restored.client, "company-one", ["TST-1"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one"], before))
+      .toMatchObject({ denied: true, order: "after" });
+    expect(readHistoryGuard(restored.client, "company-one", ["TST-1"], before))
+      .toMatchObject({ denied: true, order: "after" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], before))
+      .toMatchObject({ denied: true, order: "after" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+
+    await restored.client.fetchQuery({ queryKey: queryKeys.issues.comments("task-one"), queryFn: async () => [] });
+    const after = captureHistoryStart(restored.client)!;
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one"], after))
+      .toMatchObject({ denied: false, order: "after" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one"], old))
+      .toMatchObject({ denied: false, order: "beforeOrEqual" });
+    expect(readHistoryGuard(restored.client, "company-one", ["TST-1"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], old))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-neighbor"), "core"]))
+      .toMatchObject({ title: "Neighbor" });
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-other"), "core"]))
+      .toMatchObject({ title: "Other company" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-neighbor"], after))
+      .toMatchObject({ denied: false, order: "none" });
+    expect(readHistoryGuard(restored.client, "company-two", ["task-other"], after))
+      .toMatchObject({ denied: false, order: "none" });
+  });
+  it("does not spread a colliding identifier refusal across companies", async () => {
+    const first = setup(); seed(first.client);
+    const firstCore = {
+      id: "task-one", identifier: "SHARED-1", companyId: "company-one",
+      title: "First company task",
+    };
+    const secondCore = {
+      id: "task-two", identifier: "SHARED-1", companyId: "company-two",
+      title: "Second company task",
+    };
+    first.client.setQueryData([...queryKeys.issues.detail("task-one"), "core"], firstCore);
+    first.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], secondCore);
+    const oldStamp = captureHistoryStart(first.client)!;
+    first.client.setQueryData([...queryKeys.issues.comments("task-one"), "recent"], [{ id: "one-comment" }]);
+    first.client.setQueryData([...queryKeys.issues.comments("task-two"), "recent"], [{ id: "two-comment" }]);
+    first.client.setQueryData([...queryKeys.issues.comments("SHARED-1"), "recent"], [{ id: "ambiguous-comment" }]);
+    const freshStamp = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("SHARED-1"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    const afterStamp = captureHistoryStart(first.client)!;
+    expect(first.client.getQueryData([...queryKeys.issues.comments("SHARED-1"), "recent"])).toBeUndefined();
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toEqual(firstCore);
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"])).toEqual(secondCore);
+    expect(first.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"])).toEqual([{ id: "one-comment" }]);
+    expect(first.client.getQueryData([...queryKeys.issues.comments("task-two"), "recent"])).toEqual([{ id: "two-comment" }]);
+    for (const stamp of [oldStamp, freshStamp, afterStamp]) {
+      expect(readHistoryGuard(first.client, "company-one", ["task-one"], stamp))
+        .toMatchObject({ sameSession: true, denied: false, order: "none" });
+      expect(readHistoryGuard(first.client, "company-two", ["task-two"], stamp))
+        .toMatchObject({ sameSession: true, denied: false, order: "none" });
+    }
+    expect(readHistoryGuard(first.client, "company-one", ["SHARED-1"], oldStamp))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-two", ["SHARED-1"], freshStamp))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "SHARED-1"], afterStamp))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+  });
+  it("keeps ambiguous and unknown history refs denied without mutating the cache", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData([...queryKeys.issues.detail("task-one"), "core"], {
+      id: "task-one", identifier: "SHARED-1", companyId: "company-one",
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], {
+      id: "task-two", identifier: "SHARED-1", companyId: "company-two",
+    });
+    const stamp = captureHistoryStart(first.client)!;
+    const ref = "SHARED-1";
+    await first.client.fetchQuery({ queryKey: [...queryKeys.issues.comments(ref), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    const after = captureHistoryStart(first.client)!;
+    const beforeCount = first.client.getQueryCache().getAll().length;
+    expect(readHistoryGuard(first.client, "company-one", [ref, "missing-ref"], after))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-one", ["missing-ref"], after))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-three", [ref], after))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], stamp))
+      .toMatchObject({ sameSession: true, denied: false, order: "none" });
+    expect(readHistoryGuard(first.client, "company-one", [ref], stamp))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", ref], after))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], after))
+      .toMatchObject({ sameSession: true, denied: false, order: "none" });
+    expect(first.client.getQueryCache().getAll()).toHaveLength(beforeCount);
+    expect(first.client.getQueryData(queryKeys.issues.detail(ref))).toBeUndefined();
+  });
+  it("keeps an unambiguous refusal boundary isolated to its linked task", async () => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData([...queryKeys.issues.detail("task-one"), "core"], {
+      id: "task-one", identifier: "TST-1", companyId: "company-one",
+    });
+    first.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], {
+      id: "task-two", identifier: "TST-2", companyId: "company-two",
+    });
+    const before = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], before))
+      .toMatchObject({ sameSession: true, denied: true, order: "beforeOrEqual" });
+    expect(readHistoryGuard(first.client, "company-two", ["task-two"], before))
+      .toMatchObject({ sameSession: true, denied: false, order: "none" });
+  });
+  it("does not assign a response company when the read started with unknown ownership", async () => {
+    const first = setup(); seed(first.client);
+    first.client.removeQueries({ queryKey: queryKeys.issues.detail("task-one") });
+    const queryKey = [...queryKeys.issues.comments("unowned-ref"), "recent"] as const;
+    await first.client.fetchQuery({ queryKey, queryFn: async () => {
+      first.client.setQueryData(queryKeys.issues.detail("unowned-ref"), {
+        id: "unowned-ref", identifier: "LATE-1", companyId: "company-one",
+      });
+      return [];
+    } });
+    const stamp = captureHistoryStart(first.client)!;
+    const beforeCount = first.client.getQueryCache().getAll().length;
+    expect(readHistoryGuard(first.client, "company-one", ["unowned-ref", "LATE-1"], stamp))
+      .toMatchObject({ sameSession: true, denied: true, order: "unknown" });
+    expect(first.client.getQueryCache().getAll()).toHaveLength(beforeCount);
+  });
+  it.each(["clear", "dispose", "replacement", "account-change", "logout-login"] as const)("invalidates a history stamp across %s generation boundaries", async boundary => {
+    const first = setup(); seed(first.client);
+    const stamp = captureHistoryStart(first.client)!;
+    if (boundary === "clear") first.handle.clear();
+    if (boundary === "dispose") first.handle.dispose();
+    if (boundary === "replacement") {
+      const replacement = startPersistedQueryCache(first.client, { storage: first.storage, buildId: "build-one", eventTarget: null });
+      handles.push(() => replacement.dispose());
+    }
+    if (boundary === "account-change") {
+      await first.client.fetchQuery({ queryKey: queryKeys.auth.session, staleTime: 0, queryFn: async () => session("bob") });
+      await first.client.fetchQuery({ queryKey: queryKeys.auth.session, staleTime: 0, queryFn: async () => session("alice") });
+    }
+    if (boundary === "logout-login") {
+      await first.client.fetchQuery({ queryKey: queryKeys.auth.session, staleTime: 0, queryFn: async () => null });
+      await first.client.fetchQuery({ queryKey: queryKeys.auth.session, staleTime: 0, queryFn: async () => session() });
+    }
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], stamp)).toMatchObject({ sameSession: false, denied: true, order: "unknown" });
+  });
+  it("keeps a replacement controller current after repeated disposal of its predecessor", () => {
+    const first = setup(); seed(first.client);
+    const oldStamp = captureHistoryStart(first.client)!;
+    const replacement = startPersistedQueryCache(first.client, { storage: first.storage, buildId: "build-one", eventTarget: null });
+    handles.push(() => replacement.dispose());
+    first.handle.dispose();
+    first.handle.dispose();
+    const current = captureHistoryStart(first.client)!;
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], oldStamp)).toMatchObject({ sameSession: false, denied: true, order: "unknown" });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], current)).toMatchObject({ sameSession: true, denied: false, order: "none" });
+  });
+  it("unsubscribes the previous controller when a replacement starts", () => {
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const target = {
+      addEventListener: (type: string, listener: EventListenerOrEventListenerObject) => {
+        const set = listeners.get(type) ?? new Set(); set.add(listener); listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => listeners.get(type)?.delete(listener),
+    } as unknown as Window;
+    const client = new QueryClient();
+    const old = startPersistedQueryCache(client, { storage: new MemoryStorage(), buildId: "build-one", eventTarget: target });
+    expect(listeners.get("storage")?.size).toBe(1);
+    const replacement = startPersistedQueryCache(client, { storage: new MemoryStorage(), buildId: "build-one", eventTarget: target });
+    handles.push(() => { old.dispose(); replacement.dispose(); client.clear(); });
+    expect(listeners.get("storage")?.size).toBe(1);
+  });
+  it("keeps denial and generation guards in memory without build persistence", async () => {
+    const first = setup(undefined, undefined, undefined, null); seed(first.client);
+    const old = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: queryKeys.issues.comments("task-one"),
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], old)).toMatchObject({ sameSession: true, denied: true, order: "beforeOrEqual" });
+    await first.client.fetchQuery({ queryKey: queryKeys.auth.session, staleTime: 0, queryFn: async () => session("bob") });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], old)).toMatchObject({ sameSession: false, denied: true, order: "unknown" });
+  });
+  it("preserves denial and stamps through a refresh of the same session", async () => {
+    const first = setup(); seed(first.client);
+    const old = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: queryKeys.issues.comments("task-one"),
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    const beforeRefresh = readHistoryGuard(first.client, "company-one", ["task-one"], old);
+    await first.client.fetchQuery({ queryKey: queryKeys.auth.session, staleTime: 0, queryFn: async () => session("alice") });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], old)).toEqual(beforeRefresh);
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], captureHistoryStart(first.client)!)).toMatchObject({ sameSession: true, denied: true, order: "after" });
+  });
+  it.each(["recent", "earlier", "pages"] as const)("guards a standalone %s history window", async window => {
+    const first = setup(); seed(first.client);
+    first.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one" });
+    const key = window === "pages" ? queryKeys.issues.comments("task-one") : [...queryKeys.issues.comments("task-one"), window] as const;
+    const stamp = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: key, queryFn: async () => { throw new ApiError("Gone", 410, null); } }).catch(() => {});
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], stamp)).toMatchObject({ denied: true, order: "beforeOrEqual" });
+    await first.client.fetchQuery({ queryKey: key, staleTime: 0, queryFn: async () => [] });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], captureHistoryStart(first.client)!)).toMatchObject({ denied: false, order: "after" });
+  });
+  it("ignores linked and overlong comment keys as history collections", async () => {
+    const first = setup(); seed(first.client);
+    for (const queryKey of [
+      [...queryKeys.issues.comments("task-one"), "linked"],
+      [...queryKeys.issues.comments("task-one"), "recent", "extra"],
+    ]) {
+      await first.client.fetchQuery({ queryKey, queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    }
+    const guard = readHistoryGuard(first.client, "company-one", ["task-one"], captureHistoryStart(first.client)!);
+    expect(guard).toMatchObject({ denied: false, order: "none" });
+  });
+  it("clears only the refused linked comment and does not clear a collection refusal", async () => {
+    const first = setup(); seed(first.client);
+    const core = [...queryKeys.issues.detail("task-one"), "core"] as const;
+    await first.client.fetchQuery({ queryKey: core, staleTime: 0,
+      queryFn: async () => ({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Confirmed task" }) });
+    const linked = (id: string) => [...queryKeys.issues.comments("task-one"), "linked", id] as const;
+    const linkedOne = linked("comment-one");
+    const linkedTwo = linked("comment-two");
+    const recent = [...queryKeys.issues.comments("task-one"), "recent"] as const;
+    const neighbor = [...queryKeys.issues.detail("task-two"), "core"] as const;
+    first.client.setQueryData(linkedOne, { id: "comment-one", body: "linked one" });
+    first.client.setQueryData(linkedTwo, { id: "comment-two", body: "linked two" });
+    first.client.setQueryData(recent, [{ id: "history-one" }]);
+    first.client.setQueryData(neighbor, { id: "task-two", companyId: "company-one", title: "Neighbor" });
+    first.handle.flush();
+
+    await first.client.fetchQuery({ queryKey: linkedOne, staleTime: 0,
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(first.client.getQueryData(linkedOne)).toBeUndefined();
+    expect(first.client.getQueryData(linkedTwo)).toMatchObject({ id: "comment-two" });
+    expect(first.client.getQueryData(recent)).toEqual([{ id: "history-one" }]);
+    expect(first.client.getQueryData(core)).toMatchObject({ title: "Confirmed task" });
+    expect(first.client.getQueryData(neighbor)).toMatchObject({ title: "Neighbor" });
+    first.handle.flush();
+    const saved = [...first.storage.values.values()].join(" ");
+    expect(saved).not.toContain("comment-one");
+    // Linked comments are intentionally outside the persisted first frame.
+    expect(saved).toContain("history-one");
+
+    const beforeRefusal = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: recent, staleTime: 0,
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], beforeRefusal))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    await first.client.fetchQuery({ queryKey: linkedOne, staleTime: 0,
+      queryFn: async () => ({ id: "comment-one", body: "refetched linked" }) });
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], beforeRefusal))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+    first.handle.flush();
+    expect(first.client.getQueryData(core)).toMatchObject({ title: "Confirmed task" });
+    expect(first.client.getQueryData(neighbor)).toMatchObject({ title: "Neighbor" });
+  });
+  it("cancels active collection reads for both aliases before clearing refused history", async () => {
+    const first = setup(); seed(first.client);
+    await first.client.fetchQuery({ queryKey: [...queryKeys.issues.detail("task-one"), "core"], staleTime: 0,
+      queryFn: async () => ({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Confirmed task" }) });
+    const pages = queryKeys.issues.comments("task-one");
+    const earlier = [...queryKeys.issues.comments("TST-1"), "earlier"] as const;
+    const recent = [...queryKeys.issues.comments("task-one"), "recent"] as const;
+    first.client.setQueryData(recent, [{ id: "stale-recent" }]);
+    first.client.setQueryData(earlier, [{ id: "stale-earlier" }]);
+    first.handle.flush();
+
+    let resolvePages!: (value: Array<{ id: string }>) => void;
+    let rejectEarlier!: (error: Error) => void;
+    const oldPages = first.client.fetchQuery({ queryKey: pages, staleTime: 0,
+      queryFn: () => new Promise(resolve => { resolvePages = resolve; }) });
+    const oldEarlier = first.client.fetchQuery({ queryKey: earlier, staleTime: 0,
+      queryFn: () => new Promise((_resolve, reject) => { rejectEarlier = reject; }) });
+    const oldPagesSettled = oldPages.catch(() => {});
+    const oldEarlierSettled = oldEarlier.catch(() => {});
+    await Promise.resolve();
+
+    const refusalStamp = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: recent, staleTime: 0,
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(first.client.getQueryData(pages)).toBeUndefined();
+    expect(first.client.getQueryData(earlier)).toBeUndefined();
+    const savedAfterRefusal = [...first.storage.values.values()].join(" ");
+    expect(savedAfterRefusal).not.toContain("stale-recent");
+    expect(savedAfterRefusal).not.toContain("stale-earlier");
+    resolvePages([{ id: "late-pages-before-fresh" }]);
+    await oldPagesSettled;
+    expect(first.client.getQueryData(pages)).toBeUndefined();
+    expect(readHistoryGuard(first.client, "company-one", ["task-one", "TST-1"], refusalStamp))
+      .toMatchObject({ denied: true, order: "beforeOrEqual" });
+
+    const freshStamp = captureHistoryStart(first.client)!;
+    await first.client.fetchQuery({ queryKey: recent, staleTime: 0,
+      queryFn: async () => [{ id: "fresh-recent" }] });
+    expect(first.client.getQueryData(recent)).toEqual([{ id: "fresh-recent" }]);
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], freshStamp))
+      .toMatchObject({ denied: false, order: "after" });
+
+    rejectEarlier(new ApiError("Not found", 404, null));
+    await oldEarlierSettled;
+    expect(first.client.getQueryData(recent)).toEqual([{ id: "fresh-recent" }]);
+    expect(readHistoryGuard(first.client, "company-one", ["task-one"], freshStamp))
+      .toMatchObject({ denied: false, order: "after" });
+    first.handle.flush();
+    const savedAfterFlush = [...first.storage.values.values()].join(" ");
+    expect(savedAfterFlush).not.toContain("stale-recent");
+    expect(savedAfterFlush).not.toContain("stale-earlier");
+    expect(savedAfterFlush).not.toContain("late-pages-before-fresh");
+    expect(first.client.getQueryData(pages)).toBeUndefined();
+    expect(first.client.getQueryData(earlier)).toBeUndefined();
+    const cold = setup(first.storage);
+    expect(cold.client.getQueryData(recent)).toEqual([{ id: "fresh-recent" }]);
+    expect(cold.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"]))
+      .toMatchObject({ title: "Confirmed task" });
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"]))
+      .toMatchObject({ title: "Confirmed task" });
+  });
+  it("cancels and clears both comment-input batch key shapes on history refusal", async () => {
+    const first = setup(); seed(first.client);
+    await first.client.fetchQuery({ queryKey: [...queryKeys.issues.detail("task-one"), "core"], staleTime: 0,
+      queryFn: async () => ({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Confirmed task" }) });
+    first.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"],
+      { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Neighbor task" });
+    const batchIds = ["issues", "comment-inputs", "task-one", "batch-ids"] as const;
+    const batch = ["issues", "comment-inputs", "TST-1", "batch", ["input-one", "input-two"]] as const;
+    const recent = [...queryKeys.issues.comments("task-one"), "recent"] as const;
+    first.client.setQueryData(batchIds, [{ id: "stale-batch-ids" }]);
+    first.client.setQueryData(batch, [{ id: "stale-batch" }]);
+    first.handle.flush();
+    const snapshotBefore = [...first.storage.values.values()].join(" ");
+    expect(snapshotBefore).toContain("stale-batch-ids");
+    expect(snapshotBefore).toContain("stale-batch");
+
+    let resolveBatchIds!: (value: Array<{ id: string }>) => void;
+    let resolveBatch!: (value: Array<{ id: string }>) => void;
+    const activeBatchIds = first.client.fetchQuery({ queryKey: batchIds, staleTime: 0,
+      queryFn: () => new Promise(resolve => { resolveBatchIds = resolve; }) });
+    const activeBatch = first.client.fetchQuery({ queryKey: batch, staleTime: 0,
+      queryFn: () => new Promise(resolve => { resolveBatch = resolve; }) });
+    const settledBatchIds = activeBatchIds.catch(() => {});
+    const settledBatch = activeBatch.catch(() => {});
+    await Promise.resolve();
+    expect(first.client.getQueryState(batchIds)?.fetchStatus).toBe("fetching");
+    expect(first.client.getQueryState(batch)?.fetchStatus).toBe("fetching");
+
+    await first.client.fetchQuery({ queryKey: recent, staleTime: 0,
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(first.client.getQueryData(batchIds)).toBeUndefined();
+    expect(first.client.getQueryData(batch)).toBeUndefined();
+    const snapshotAfterRefusal = [...first.storage.values.values()].join(" ");
+    expect(snapshotAfterRefusal).not.toContain("stale-batch-ids");
+    expect(snapshotAfterRefusal).not.toContain("stale-batch");
+
+    resolveBatchIds([{ id: "late-batch-ids" }]);
+    resolveBatch([{ id: "late-batch" }]);
+    await Promise.all([settledBatchIds, settledBatch]);
+    expect(first.client.getQueryData(batchIds)).toBeUndefined();
+    expect(first.client.getQueryData(batch)).toBeUndefined();
+    first.handle.flush();
+    const snapshotAfterFlush = [...first.storage.values.values()].join(" ");
+    for (const stale of ["stale-batch-ids", "stale-batch", "late-batch-ids", "late-batch"])
+      expect(snapshotAfterFlush).not.toContain(stale);
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"]))
+      .toMatchObject({ title: "Confirmed task" });
+    expect(first.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+  });
+  it("removes snapshot-only core on history refusal but preserves a core confirmed by its own read", async () => {
+    const first = setup(); seed(first.client);
+    first.handle.flush();
+    const snapshotOnly = setup(first.storage);
+    await snapshotOnly.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(snapshotOnly.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toBeUndefined();
+    expect(setup(first.storage).client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toBeUndefined();
+
+    const verifiedStorage = new MemoryStorage();
+    const verified = setup(verifiedStorage); seed(verified.client);
+    const fullKey = queryKeys.issues.detail("task-one");
+    const coreKey = [...fullKey, "core"];
+    verified.client.setQueryData(fullKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Stale full" });
+    verified.client.setQueryData([...queryKeys.issues.comments("task-one"), "recent"], { comments: [{ id: "old-full-window" }] });
+    verified.client.setQueryData([...queryKeys.issues.comments("TST-1"), "recent"], { comments: [{ id: "old-id-window" }] });
+    verified.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Neighbor task" });
+    verified.handle.flush();
+    const restored = setup(verifiedStorage);
+    expect(restored.client.getQueryData(fullKey)).toMatchObject({ title: "Stale full" });
+    expect(restored.client.getQueryState(fullKey)?.status).toBe("success");
+    // setQueryData confirms the core projection independently of snapshot hydration.
+    expect(isRestoredSavedRead(restored.client, coreKey)).toBe(true);
+    restored.client.setQueryData(coreKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Confirmed task" });
+    expect(isRestoredSavedRead(restored.client, coreKey)).toBe(false);
+    expect(restored.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed task" });
+    expect(restored.client.getQueryState(coreKey)?.status).toBe("success");
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("TST-1"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(restored.client.getQueryState(fullKey)).toMatchObject({ status: "pending", fetchStatus: "idle", error: null });
+    expect(restored.client.getQueryData(fullKey)).toBeUndefined();
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-one"), "core"])).toMatchObject({ title: "Confirmed task" });
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"])).toBeUndefined();
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("TST-1"), "recent"])).toBeUndefined();
+    const savedImmediately = [...verifiedStorage.values.values()].join(" ");
+    expect(savedImmediately).not.toContain("Stale full");
+    expect(savedImmediately).not.toContain("old-full-window");
+    expect(savedImmediately).not.toContain("old-id-window");
+    expect(savedImmediately).toContain("Confirmed task");
+    expect(savedImmediately).toContain("Neighbor task");
+    restored.handle.flush();
+    const savedAfterFlush = [...verifiedStorage.values.values()].join(" ");
+    expect(savedAfterFlush).not.toContain("Stale full");
+    expect(savedAfterFlush).not.toContain("old-full-window");
+    expect(savedAfterFlush).not.toContain("old-id-window");
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], captureHistoryStart(restored.client)!))
+      .toMatchObject({ denied: true });
+    const reloaded = setup(verifiedStorage);
+    expect(reloaded.client.getQueryData(fullKey)).toBeUndefined();
+    expect(reloaded.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed task" });
+    expect(reloaded.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"])).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.comments("TST-1"), "recent"])).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+  });
+  it("removes snapshot-only core after history refusal but preserves a full confirmed by its own read", async () => {
+    const storage = new MemoryStorage();
+    const source = setup(storage); seed(source.client);
+    source.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one", name: "Example" }, { id: "company-two", name: "Other" }],
+      unauthorized: false,
+    });
+    const coreKey = [...queryKeys.issues.detail("task-one"), "core"];
+    source.client.setQueryData(queryKeys.issues.detail("task-one"), { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Stale core owner" });
+    source.client.setQueryData([...queryKeys.issues.comments("task-one"), "recent"], { comments: [{ id: "old-task-window" }] });
+    source.client.setQueryData([...queryKeys.issues.comments("TST-1"), "recent"], { comments: [{ id: "old-id-window" }] });
+    source.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Neighbor task" });
+    source.handle.flush();
+
+    const restored = setup(storage);
+    const fullKey = queryKeys.issues.detail("task-one");
+    expect(isRestoredSavedRead(restored.client, coreKey)).toBe(true);
+    expect(isRestoredSavedRead(restored.client, fullKey)).toBe(true);
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"]))
+      .toMatchObject({ comments: [{ id: "old-task-window" }] });
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("TST-1"), "recent"]))
+      .toMatchObject({ comments: [{ id: "old-id-window" }] });
+
+    await restored.client.fetchQuery({ queryKey: fullKey, staleTime: 0, queryFn: async () =>
+      ({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Confirmed full" }) });
+    expect(isRestoredSavedRead(restored.client, fullKey)).toBe(false);
+    expect(restored.client.getQueryData(fullKey)).toMatchObject({ title: "Confirmed full" });
+    expect(restored.client.getQueryData(coreKey)).toMatchObject({ title: "Saved task" });
+
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+    expect(restored.client.getQueryState(coreKey)).toMatchObject({ status: "pending", fetchStatus: "idle", error: null });
+    expect(restored.client.getQueryData(coreKey)).toBeUndefined();
+    expect(restored.client.getQueryData(fullKey)).toMatchObject({ title: "Confirmed full" });
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"])).toBeUndefined();
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("TST-1"), "recent"])).toBeUndefined();
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], captureHistoryStart(restored.client)!))
+      .toMatchObject({ denied: true });
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+
+    const account = bindAccount(restored.client);
+    auth.getSession.mockResolvedValue(session());
+    await account.whenAccountReady();
+    expect(hasUnverifiedSession(restored.client)).toBe(false);
+    restored.handle.flush();
+    const saved = [...storage.values.values()].join(" ");
+    expect(saved).toContain("Confirmed full");
+    expect(saved).not.toContain("Saved task");
+    expect(saved).not.toContain("old-task-window");
+    expect(saved).not.toContain("old-id-window");
+    const reloaded = setup(storage);
+    expect(reloaded.client.getQueryData(fullKey)).toMatchObject({ title: "Confirmed full" });
+    expect(reloaded.client.getQueryData(coreKey)).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"])).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.comments("TST-1"), "recent"])).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+  });
+  it("keeps a pending core read alive when history is refused", async () => {
+    const storage = new MemoryStorage();
+    const source = setup(storage); seed(source.client);
+    const fullKey = queryKeys.issues.detail("task-one");
+    const coreKey = [...fullKey, "core"];
+    source.client.setQueryData(fullKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Snapshot full" });
+    source.client.setQueryData([...queryKeys.issues.comments("task-one"), "recent"], { comments: [{ id: "old-task-window" }] });
+    source.client.setQueryData([...queryKeys.issues.comments("TST-1"), "recent"], { comments: [{ id: "old-id-window" }] });
+    source.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Neighbor task" });
+    source.handle.flush();
+
+    const restored = setup(storage);
+    let resolveCore!: (value: { id: string; identifier: string; companyId: string; title: string }) => void;
+    const pendingCore = restored.client.fetchQuery({ queryKey: coreKey, staleTime: 0, queryFn: () => new Promise(resolve => { resolveCore = resolve; }) });
+    await vi.waitFor(() => expect(restored.client.getQueryState(coreKey)?.fetchStatus).toBe("fetching"));
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+
+    expect(restored.client.getQueryState(coreKey)?.fetchStatus).toBe("fetching");
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"])).toBeUndefined();
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("TST-1"), "recent"])).toBeUndefined();
+    expect(restored.client.getQueryState(fullKey)).toMatchObject({ status: "pending", fetchStatus: "idle", error: null });
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], captureHistoryStart(restored.client)!))
+      .toMatchObject({ denied: true });
+
+    resolveCore({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Confirmed core" });
+    await expect(pendingCore).resolves.toMatchObject({ title: "Confirmed core" });
+    expect(restored.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed core" });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], captureHistoryStart(restored.client)!))
+      .toMatchObject({ denied: true });
+
+    auth.getSession.mockResolvedValue(session());
+    await bindAccount(restored.client).whenAccountReady();
+    expect(hasUnverifiedSession(restored.client)).toBe(false);
+    restored.handle.flush();
+    const serialized = [...storage.values.values()].join(" ");
+    expect(serialized).toContain("Confirmed core");
+    expect(serialized).toContain("Neighbor task");
+    expect(serialized).not.toContain("Snapshot full");
+    expect(serialized).not.toContain("old-task-window");
+    expect(serialized).not.toContain("old-id-window");
+
+    const reloaded = setup(storage);
+    expect(reloaded.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed core" });
+    expect(reloaded.client.getQueryData(fullKey)).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.comments("task-one"), "recent"])).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.comments("TST-1"), "recent"])).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+  });
+  it("clears the task and history when its own core read is refused", async () => {
+    const storage = new MemoryStorage();
+    const source = setup(storage); seed(source.client);
+    source.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one", name: "Example" }, { id: "company-two", name: "Other" }],
+      unauthorized: false,
+    });
+    source.client.setQueryData([...queryKeys.access.currentBoardAccess, "alice"], {
+      userId: "alice", companyIds: ["company-one", "company-two"], isInstanceAdmin: false,
+    });
+    const fullKey = queryKeys.issues.detail("task-one");
+    const idFullKey = queryKeys.issues.detail("TST-1");
+    const coreKey = [...fullKey, "core"];
+    const idCoreKey = [...idFullKey, "core"];
+    const listKey = queryKeys.issues.list("company-one");
+    const otherListKey = queryKeys.issues.list("company-two");
+    const inboxKey = [...queryKeys.issues.listMineByMe("company-one"), "index", "with-routine-executions", "live-descendant-summary", 100, "alice"] as const;
+    const otherInboxKey = [...queryKeys.issues.listMineByMe("company-two"), "index", "with-routine-executions", "live-descendant-summary", 100, "alice"] as const;
+    const taskWindow = [...queryKeys.issues.comments("task-one"), "recent"];
+    const idWindow = [...queryKeys.issues.comments("TST-1"), "recent"];
+    source.client.setQueryData(fullKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Full task" });
+    source.client.setQueryData(idFullKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Full identifier" });
+    source.client.setQueryData(idCoreKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Core identifier" });
+    source.client.setQueryData(listKey, { issues: [{ id: "task-one", identifier: "TST-1", title: "Listed task" }, { id: "task-two", title: "Neighbor task" }] });
+    source.client.setQueryData(inboxKey, [
+      { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Inbox task" },
+      { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Inbox neighbor" },
+    ]);
+    source.client.setQueryData(otherInboxKey, [
+      { id: "task-three", identifier: "TST-1", companyId: "company-two", title: "Other company collision" },
+      { id: "task-four", identifier: "TST-4", companyId: "company-two", title: "Other company neighbor" },
+    ]);
+    source.client.setQueryData(taskWindow, { comments: [{ id: "task-chat" }] });
+    source.client.setQueryData(idWindow, { comments: [{ id: "id-chat" }] });
+    source.client.setQueryData([...queryKeys.issues.comments("task-one"), "earlier"], { comments: [{ id: "task-earlier" }] });
+    source.client.setQueryData([...queryKeys.issues.comments("TST-1"), "earlier"], { comments: [{ id: "id-earlier" }] });
+    source.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Neighbor task" });
+    source.client.setQueryData([...queryKeys.issues.comments("task-two"), "recent"], { comments: [{ id: "neighbor-chat" }] });
+    source.handle.flush();
+
+    const snapshotQuery = (key: readonly unknown[]) => [...storage.values.values()]
+      .flatMap(raw => {
+        try { return (JSON.parse(raw) as { state?: { queries?: Array<{ queryKey: unknown[]; state: { data: unknown } }> } }).state?.queries ?? []; }
+        catch { return []; }
+      })
+      .find(query => JSON.stringify(query.queryKey) === JSON.stringify(key))?.state.data;
+    const savedSnapshot = [...storage.values.values()].join(" ");
+    expect(savedSnapshot).toContain("Inbox task");
+    expect(savedSnapshot).toContain("Inbox neighbor");
+    expect(savedSnapshot).toContain("Other company collision");
+
+    const restored = setup(storage);
+    expect(restored.client.getQueryData(inboxKey)).toEqual([
+      { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Inbox task" },
+      { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Inbox neighbor" },
+    ]);
+    expect(restored.client.getQueryData(otherInboxKey)).toMatchObject([
+      { identifier: "TST-1", title: "Other company collision" },
+      { identifier: "TST-4", title: "Other company neighbor" },
+    ]);
+    expect(snapshotQuery(inboxKey)).toEqual([
+      { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Inbox task" },
+      { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Inbox neighbor" },
+    ]);
+    expect(snapshotQuery(otherInboxKey)).toEqual([
+      { id: "task-three", identifier: "TST-1", companyId: "company-two", title: "Other company collision" },
+      { id: "task-four", identifier: "TST-4", companyId: "company-two", title: "Other company neighbor" },
+    ]);
+    // This ordinary list is intentionally memory-only; verify its scrub independently.
+    restored.client.setQueryData(listKey, { issues: [
+      { id: "task-one", identifier: "TST-1", title: "Listed task" },
+      { id: "task-two", title: "Neighbor task" },
+      { id: "task-one", identifier: "TST-1", companyId: "company-two", title: "Explicit other-company row" },
+    ] });
+    restored.client.setQueryData(otherListKey, [
+      { id: "task-three", identifier: "TST-1", companyId: "company-two", title: "Other company listed task" },
+      { id: "task-four", identifier: "TST-4", companyId: "company-two", title: "Other company listed neighbor" },
+    ]);
+    await restored.client.fetchQuery({ queryKey: idCoreKey, staleTime: 0, queryFn: async () => {
+      throw new ApiError("Forbidden", 403, null);
+    } }).catch(() => {});
+
+    expect(snapshotQuery(otherInboxKey)).toEqual([
+      { id: "task-three", identifier: "TST-1", companyId: "company-two", title: "Other company collision" },
+      { id: "task-four", identifier: "TST-4", companyId: "company-two", title: "Other company neighbor" },
+    ]);
+
+    for (const key of [fullKey, idFullKey, coreKey, idCoreKey, taskWindow, idWindow,
+      [...queryKeys.issues.comments("task-one"), "earlier"], [...queryKeys.issues.comments("TST-1"), "earlier"]]) {
+      expect(restored.client.getQueryData(key)).toBeUndefined();
+    }
+    expect(restored.client.getQueryData(listKey)).toEqual({ issues: [
+      { id: "task-two", title: "Neighbor task" },
+      { id: "task-one", identifier: "TST-1", companyId: "company-two", title: "Explicit other-company row" },
+    ] });
+    expect(restored.client.getQueryData(inboxKey)).toEqual([
+      { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Inbox neighbor" },
+    ]);
+    expect(restored.client.getQueryData(otherInboxKey)).toMatchObject([
+      { identifier: "TST-1", title: "Other company collision" },
+      { identifier: "TST-4", title: "Other company neighbor" },
+    ]);
+    expect(restored.client.getQueryData(otherListKey)).toEqual([
+      { id: "task-three", identifier: "TST-1", companyId: "company-two", title: "Other company listed task" },
+      { id: "task-four", identifier: "TST-4", companyId: "company-two", title: "Other company listed neighbor" },
+    ]);
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"])).toMatchObject({ title: "Neighbor task" });
+    expect(restored.client.getQueryData([...queryKeys.issues.comments("task-two"), "recent"])).toMatchObject({ comments: [{ id: "neighbor-chat" }] });
+    const immediateSnapshot = [...storage.values.values()].join(" ");
+    for (const stale of ["Full task", "Full identifier", "Core identifier", "Listed task", "Inbox task", "task-chat", "id-chat", "task-earlier", "id-earlier"])
+      expect(immediateSnapshot).not.toContain(stale);
+    expect(immediateSnapshot).toContain("Neighbor task");
+    expect(immediateSnapshot).toContain("neighbor-chat");
+
+    auth.getSession.mockResolvedValue(session());
+    await bindAccount(restored.client).whenAccountReady();
+    expect(hasUnverifiedSession(restored.client)).toBe(false);
+    restored.handle.flush();
+    const flushedSnapshot = [...storage.values.values()].join(" ");
+    for (const stale of ["Full task", "Full identifier", "Core identifier", "Listed task", "Inbox task", "task-chat", "id-chat", "task-earlier", "id-earlier"])
+      expect(flushedSnapshot).not.toContain(stale);
+    expect(flushedSnapshot).toContain("Inbox neighbor");
+    expect(flushedSnapshot).toContain("Other company collision");
+    const reloaded = setup(storage);
+    expect(reloaded.client.getQueryData(inboxKey)).toEqual([
+      { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Inbox neighbor" },
+    ]);
+    expect(reloaded.client.getQueryData(otherInboxKey)).toMatchObject([
+      { identifier: "TST-1", title: "Other company collision" },
+      { identifier: "TST-4", title: "Other company neighbor" },
+    ]);
+    for (const key of [fullKey, idFullKey, coreKey, idCoreKey, taskWindow, idWindow])
+      expect(reloaded.client.getQueryData(key)).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"])).toMatchObject({ title: "Neighbor task" });
+    expect(reloaded.client.getQueryData([...queryKeys.issues.comments("task-two"), "recent"])).toMatchObject({ comments: [{ id: "neighbor-chat" }] });
+  });
+  it("scrubs recent history by company and ref across a colliding identifier", async () => {
+    const storage = new MemoryStorage();
+    const source = setup(storage); seed(source.client);
+    source.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one" }, { id: "company-two" }], unauthorized: false,
+    });
+    source.client.setQueryData([...queryKeys.access.currentBoardAccess, "alice"], {
+      userId: "alice", companyIds: ["company-one", "company-two"], isInstanceAdmin: false,
+    });
+    source.client.setQueryData([...queryKeys.issues.detail("task-one"), "core"], {
+      id: "task-one", companyId: "company-one", title: "A core",
+    });
+    source.client.setQueryData([...queryKeys.issues.detail("task-three"), "core"], {
+      id: "task-three", identifier: "TST-1", companyId: "company-two", title: "B core",
+    });
+    const aWindow = [...queryKeys.issues.comments("task-one"), "recent"] as const;
+    const bWindow = [...queryKeys.issues.comments("TST-1"), "recent"] as const;
+    await source.client.fetchQuery({ queryKey: aWindow, queryFn: async () => ({ comments: [{ id: "old-A" }] }) });
+    await source.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("TST-1"), "recent"],
+      queryFn: async () => ({ comments: [{ id: "confirmed-B" }] }) });
+    source.handle.flush();
+
+    const restored = setup(storage);
+    const snapshotQuery = (companyId: string, key: readonly unknown[]) => {
+      const raw = storage.getItem(`${QUERY_CACHE_PREFIX}alice:${companyId}`);
+      if (!raw) return undefined;
+      try {
+        return (JSON.parse(raw) as { state?: { queries?: Array<{ queryKey: unknown[]; state: { data: unknown } }> } })
+          .state?.queries?.find(query => JSON.stringify(query.queryKey) === JSON.stringify(key))?.state.data;
+      } catch { return undefined; }
+    };
+    expect(snapshotQuery("company-one", aWindow)).toEqual({ comments: [{ id: "old-A" }] });
+    expect(snapshotQuery("company-two", bWindow)).toEqual({ comments: [{ id: "confirmed-B" }] });
+    expect(snapshotQuery("company-one", bWindow)).toBeUndefined();
+    expect(snapshotQuery("company-two", aWindow)).toBeUndefined();
+    // Re-establish both task identities after hydration, as the production bootstrap does.
+    restored.client.setQueryData([...queryKeys.issues.detail("task-one"), "core"], {
+      id: "task-one", identifier: "TST-1", companyId: "company-one", title: "A core",
+    });
+    restored.client.setQueryData([...queryKeys.issues.detail("task-three"), "core"], {
+      id: "task-three", identifier: "TST-1", companyId: "company-two", title: "B core",
+    });
+    restored.client.removeQueries({ queryKey: bWindow, exact: true });
+    expect(restored.client.getQueryData(bWindow)).toBeUndefined();
+    expect(snapshotQuery("company-two", bWindow)).toEqual({ comments: [{ id: "confirmed-B" }] });
+    expect(hasUnverifiedSession(restored.client)).toBe(true);
+    await restored.client.fetchQuery({ queryKey: queryKeys.issues.comments("task-one"),
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+
+    expect(restored.client.getQueryData(aWindow)).toBeUndefined();
+    expect(restored.client.getQueryData(bWindow)).toBeUndefined();
+    expect(snapshotQuery("company-one", aWindow)).toBeUndefined();
+    expect(snapshotQuery("company-one", bWindow)).toBeUndefined();
+    expect(snapshotQuery("company-two", aWindow)).toBeUndefined();
+    expect(snapshotQuery("company-two", bWindow)).toEqual({ comments: [{ id: "confirmed-B" }] });
+    auth.getSession.mockResolvedValue(session());
+    await bindAccount(restored.client).whenAccountReady();
+    expect(hasUnverifiedSession(restored.client)).toBe(false);
+    restored.handle.flush();
+    expect(snapshotQuery("company-one", aWindow)).toBeUndefined();
+    expect(snapshotQuery("company-one", bWindow)).toBeUndefined();
+    expect(snapshotQuery("company-two", aWindow)).toBeUndefined();
+    expect(snapshotQuery("company-two", bWindow)).toEqual({ comments: [{ id: "confirmed-B" }] });
+
+    const reloaded = setup(storage);
+    expect(reloaded.client.getQueryData(aWindow)).toBeUndefined();
+    expect(reloaded.client.getQueryData(bWindow)).toEqual({ comments: [{ id: "confirmed-B" }] });
+  });
+  it("prefers a confirmed detail only for its exact company and query key", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const storage = new MemoryStorage();
+    const source = setup(storage); seed(source.client);
+    source.client.setQueryData([...queryKeys.access.currentBoardAccess, "alice"], {
+      userId: "alice", companyIds: ["company-one", "company-two"], isInstanceAdmin: false,
+    });
+    source.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one" }, { id: "company-two" }], unauthorized: false,
+    });
+    const key = queryKeys.issues.detail("SHARED-1");
+    const at = Date.now();
+    source.client.setQueryData(key, { id: "task-one", companyId: "company-one", title: "Snapshot" }, { updatedAt: at });
+    source.client.setQueryData([...key, "core"], { id: "task-one", companyId: "company-one", title: "Snapshot core" }, { updatedAt: at });
+    source.client.setQueryData(queryKeys.issues.detail("task-two"), {
+      id: "task-two", companyId: "company-two", title: "Other company snapshot",
+    }, { updatedAt: at });
+    source.client.setQueryData(queryKeys.issues.detail("task-three"), {
+      id: "task-three", companyId: "company-one", title: "Other key snapshot",
+    }, { updatedAt: at });
+    source.handle.flush();
+
+    // Simulate two saved envelopes that contain the same full queryKey but
+    // whose task rows prove different companies.
+    const companyTwoKey = `${QUERY_CACHE_PREFIX}alice:company-two`;
+    const companyTwoEnvelope = JSON.parse(storage.getItem(companyTwoKey)!) as {
+      state: { queries: Array<{ queryKey: unknown[]; queryHash: string; state: Record<string, unknown> & { data: unknown } }> };
+    };
+    const companyTwoTask = companyTwoEnvelope.state.queries.find(query => hashKey(query.queryKey) === hashKey(queryKeys.issues.detail("task-two")))!;
+    companyTwoEnvelope.state.queries.push({ ...companyTwoTask, queryKey: [...key], queryHash: hashKey(key), state: {
+      ...companyTwoTask.state, data: { id: "task-two", companyId: "company-two", title: "Company two snapshot" },
+    } });
+    storage.setItem(companyTwoKey, JSON.stringify(companyTwoEnvelope));
+
+    // Without a successful read in this controller generation, the normal
+    // timestamp rule still chooses the newer same-company live projection.
+    const unconfirmedStorage = new MemoryStorage();
+    unconfirmedStorage.setItem(QUERY_CACHE_ACTIVE, "alice");
+    unconfirmedStorage.setItem(`${QUERY_CACHE_PREFIX}alice:company-one`, storage.getItem(`${QUERY_CACHE_PREFIX}alice:company-one`)!);
+    const unconfirmed = setup(unconfirmedStorage);
+    seed(unconfirmed.client);
+    unconfirmed.client.setQueryData([...queryKeys.access.currentBoardAccess, "alice"], {
+      userId: "alice", companyIds: ["company-one", "company-two"], isInstanceAdmin: false,
+    });
+    unconfirmed.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one" }, { id: "company-two" }], unauthorized: false,
+    });
+    unconfirmed.client.setQueryData(key, { id: "task-one", companyId: "company-one", title: "Unconfirmed live" }, { updatedAt: at });
+    unconfirmed.handle.flush();
+    const unconfirmedSaved = JSON.parse(unconfirmedStorage.getItem(`${QUERY_CACHE_PREFIX}alice:company-one`)!) as {
+      state: { queries: Array<{ queryKey: unknown[]; state: { data: unknown } }> };
+    };
+    expect(unconfirmedSaved.state.queries.find(query => hashKey(query.queryKey) === hashKey(key))?.state.data)
+      .toEqual({ id: "task-one", companyId: "company-one", title: "Unconfirmed live" });
+
+    const restored = setup(storage);
+    auth.getSession.mockResolvedValue(session());
+    await bindAccount(restored.client).whenAccountReady();
+    expect(hasUnverifiedSession(restored.client)).toBe(false);
+    restored.client.setQueryData([...queryKeys.access.currentBoardAccess, "alice"], {
+      userId: "alice", companyIds: ["company-one", "company-two"], isInstanceAdmin: false,
+    });
+    restored.client.setQueryData(queryKeys.companies.list("alice"), {
+      companies: [{ id: "company-one" }, { id: "company-two" }], unauthorized: false,
+    });
+    await restored.client.fetchQuery({ queryKey: key, staleTime: 0,
+      queryFn: async () => ({ id: "task-one", companyId: "company-one", title: "Confirmed" }) });
+    expect(restored.client.getQueryData(key)).toEqual({ id: "task-one", companyId: "company-one", title: "Confirmed" });
+    expect(restored.client.getQueryState(key)?.dataUpdatedAt).toBe(at);
+    const coreKey = [...key, "core"] as const;
+    expect(restored.client.getQueryData(coreKey)).toMatchObject({ title: "Snapshot core" });
+    await restored.client.fetchQuery({ queryKey: coreKey, staleTime: 0,
+      queryFn: async () => ({ id: "task-one", companyId: "company-one", title: "Confirmed core" }) });
+    expect(restored.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed core" });
+    restored.handle.flush();
+    const afterFlush = JSON.parse(storage.getItem(`${QUERY_CACHE_PREFIX}alice:company-one`)!) as {
+      state: { queries: Array<{ queryKey: unknown[]; state: { data: unknown } }> };
+    };
+    expect(afterFlush.state.queries.find(query => JSON.stringify(query.queryKey) === JSON.stringify(key))?.state.data)
+      .toEqual({ id: "task-one", companyId: "company-one", title: "Confirmed" });
+    const envelopeKey = `${QUERY_CACHE_PREFIX}alice:company-one`;
+    const saved = JSON.parse(storage.getItem(envelopeKey)!) as { state: { queries: Array<{ queryKey: unknown[]; state: { data: unknown } }> } };
+    expect(saved.state.queries.find(query => JSON.stringify(query.queryKey) === JSON.stringify(key))?.state.data)
+      .toEqual({ id: "task-one", companyId: "company-one", title: "Confirmed" });
+    expect(saved.state.queries.find(query => JSON.stringify(query.queryKey) === JSON.stringify(coreKey))?.state.data)
+      .toEqual({ id: "task-one", companyId: "company-one", title: "Confirmed core" });
+    expect(saved.state.queries.find(query => JSON.stringify(query.queryKey) === JSON.stringify(queryKeys.issues.detail("task-three")))?.state.data)
+      .toEqual({ id: "task-three", companyId: "company-one", title: "Other key snapshot" });
+    const otherEnvelope = JSON.parse(storage.getItem(`${QUERY_CACHE_PREFIX}alice:company-two`)!) as {
+      state: { queries: Array<{ queryKey: unknown[]; state: { data: unknown } }> };
+    };
+    expect(otherEnvelope.state.queries.find(query => JSON.stringify(query.queryKey) === JSON.stringify(queryKeys.issues.detail("task-two")))?.state.data)
+      .toEqual({ id: "task-two", companyId: "company-two", title: "Other company snapshot" });
+    expect(otherEnvelope.state.queries.find(query => JSON.stringify(query.queryKey) === JSON.stringify(key))?.state.data)
+      .toEqual({ id: "task-two", companyId: "company-two", title: "Company two snapshot" });
+    const companyOneStorage = new MemoryStorage();
+    companyOneStorage.setItem(QUERY_CACHE_ACTIVE, "alice");
+    companyOneStorage.setItem(`${QUERY_CACHE_PREFIX}alice:root`, storage.getItem(`${QUERY_CACHE_PREFIX}alice:root`)!);
+    companyOneStorage.setItem(envelopeKey, storage.getItem(envelopeKey)!);
+    const reloaded = setup(companyOneStorage);
+    await bindAccount(reloaded.client).whenAccountReady();
+    expect(reloaded.client.getQueryData(key)).toEqual({ id: "task-one", companyId: "company-one", title: "Confirmed" });
+    expect(reloaded.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed core" });
+    expect(reloaded.client.getQueryData(queryKeys.issues.detail("task-three")))
+      .toMatchObject({ companyId: "company-one", title: "Other key snapshot" });
+    expect(reloaded.client.getQueryData(key)).toMatchObject({ companyId: "company-one", title: "Confirmed" });
+    const companyTwoStorage = new MemoryStorage();
+    companyTwoStorage.setItem(QUERY_CACHE_ACTIVE, "alice");
+    companyTwoStorage.setItem(`${QUERY_CACHE_PREFIX}alice:root`, storage.getItem(`${QUERY_CACHE_PREFIX}alice:root`)!);
+    companyTwoStorage.setItem(`${QUERY_CACHE_PREFIX}alice:company-two`, storage.getItem(`${QUERY_CACHE_PREFIX}alice:company-two`)!);
+    const reloadedCompanyTwo = setup(companyTwoStorage);
+    expect(reloadedCompanyTwo.client.getQueryData(key))
+      .toEqual({ id: "task-two", companyId: "company-two", title: "Company two snapshot" });
+  });
+  it("keeps a pending core read alive when a full read is refused", async () => {
+    const storage = new MemoryStorage();
+    const source = setup(storage); seed(source.client);
+    const fullKey = queryKeys.issues.detail("task-one");
+    const coreKey = [...fullKey, "core"];
+    const idFullKey = queryKeys.issues.detail("TST-1");
+    source.client.setQueryData(fullKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Full by UUID" });
+    source.client.setQueryData(idFullKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Full by identifier" });
+    source.client.setQueryData([...queryKeys.issues.detail("task-two"), "core"], {
+      id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Neighbor task",
+    });
+    source.handle.flush();
+
+    const restored = setup(storage);
+    let resolveCore!: (value: { id: string; identifier: string; companyId: string; title: string }) => void;
+    const pendingCore = restored.client.fetchQuery({ queryKey: coreKey, staleTime: 0,
+      queryFn: () => new Promise(resolve => { resolveCore = resolve; }) });
+    await vi.waitFor(() => expect(restored.client.getQueryState(coreKey)?.fetchStatus).toBe("fetching"));
+    await restored.client.fetchQuery({ queryKey: fullKey, staleTime: 0, queryFn: async () => {
+      throw new ApiError("Forbidden", 403, null);
+    } }).catch(() => {});
+
+    expect(restored.client.getQueryState(coreKey)?.fetchStatus).toBe("fetching");
+    expect(restored.client.getQueryData(fullKey)).toBeUndefined();
+    expect(restored.client.getQueryData(idFullKey)).toBeUndefined();
+    expect(restored.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+
+    resolveCore({ id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Confirmed core" });
+    await expect(pendingCore).resolves.toMatchObject({ title: "Confirmed core" });
+    expect(restored.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed core" });
+    auth.getSession.mockResolvedValue(session());
+    await bindAccount(restored.client).whenAccountReady();
+    expect(hasUnverifiedSession(restored.client)).toBe(false);
+    restored.handle.flush();
+    const serialized = [...storage.values.values()].join(" ");
+    expect(serialized).toContain("Confirmed core");
+    expect(serialized).toContain("Neighbor task");
+    expect(serialized).not.toContain("Full by UUID");
+    expect(serialized).not.toContain("Full by identifier");
+    const reloaded = setup(storage);
+    expect(reloaded.client.getQueryData(coreKey)).toMatchObject({ title: "Confirmed core" });
+    expect(reloaded.client.getQueryData(fullKey)).toBeUndefined();
+    expect(reloaded.client.getQueryData(idFullKey)).toBeUndefined();
+    expect(reloaded.client.getQueryData([...queryKeys.issues.detail("task-two"), "core"]))
+      .toMatchObject({ title: "Neighbor task" });
+  });
+  it("removes disk-only issue projections and history windows before session verification", async () => {
+    const storage = new MemoryStorage();
+    const source = setup(storage); seed(source.client);
+    const fullKey = queryKeys.issues.detail("task-one");
+    const coreKey = [...fullKey, "core"];
+    const taskWindow = [...queryKeys.issues.comments("task-one"), "recent"];
+    const identifierWindow = [...queryKeys.issues.comments("TST-1"), "recent"];
+    const neighborCore = [...queryKeys.issues.detail("task-two"), "core"];
+    source.client.setQueryData(fullKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Disk only full" });
+    source.client.setQueryData(coreKey, { id: "task-one", identifier: "TST-1", companyId: "company-one", title: "Disk only core" });
+    source.client.setQueryData(taskWindow, { comments: [{ id: "disk-task-window" }] });
+    source.client.setQueryData(identifierWindow, { comments: [{ id: "disk-id-window" }] });
+    source.client.setQueryData(neighborCore, { id: "task-two", identifier: "TST-2", companyId: "company-one", title: "Neighbor task" });
+    source.handle.flush();
+    const rawBefore = [...storage.values.values()].join(" ");
+    for (const key of [fullKey, coreKey, taskWindow, identifierWindow, neighborCore])
+      expect(rawBefore).toContain(JSON.stringify(key));
+
+    const restored = setup(storage);
+    expect(hasUnverifiedSession(restored.client)).toBe(true);
+    for (const key of [fullKey, coreKey, taskWindow, identifierWindow]) restored.client.removeQueries({ queryKey: key, exact: true });
+    for (const key of [fullKey, coreKey, taskWindow, identifierWindow])
+      expect(restored.client.getQueryCache().find({ queryKey: key, exact: true })).toBeUndefined();
+    expect([...storage.values.values()].join(" ")).toContain("Disk only full");
+
+    await restored.client.fetchQuery({ queryKey: [...queryKeys.issues.comments("task-one"), "recent"],
+      queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+
+    const snapshotAfterRefusal = [...storage.values.values()].join(" ");
+    for (const stale of ["Disk only full", "Disk only core", "disk-task-window", "disk-id-window"])
+      expect(snapshotAfterRefusal).not.toContain(stale);
+    expect(snapshotAfterRefusal).toContain("Neighbor task");
+    for (const key of [fullKey, coreKey, taskWindow, identifierWindow])
+      expect(restored.client.getQueryData(key)).toBeUndefined();
+    const stamp = captureHistoryStart(restored.client)!;
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one"], stamp)).toMatchObject({ denied: true });
+    expect(readHistoryGuard(restored.client, "company-one", ["TST-1"], stamp)).toMatchObject({ denied: true });
+    expect(readHistoryGuard(restored.client, "company-one", ["task-one", "TST-1"], stamp)).toMatchObject({ denied: true });
+
+    auth.getSession.mockResolvedValue(session());
+    await bindAccount(restored.client).whenAccountReady();
+    expect(hasUnverifiedSession(restored.client)).toBe(false);
+    restored.handle.flush();
+    const afterFlush = [...storage.values.values()].join(" ");
+    for (const stale of ["Disk only full", "Disk only core", "disk-task-window", "disk-id-window"])
+      expect(afterFlush).not.toContain(stale);
+    expect(afterFlush).toContain("Neighbor task");
+
+    const reloaded = setup(storage);
+    for (const key of [fullKey, coreKey, taskWindow, identifierWindow])
+      expect(reloaded.client.getQueryData(key)).toBeUndefined();
+    expect(reloaded.client.getQueryData(neighborCore)).toMatchObject({ title: "Neighbor task" });
+  });
   it("restores learned PR status and negative reads without invalidating their demand-driven freshness", () => {
     const first = setup(); seed(first.client);
     const key = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/241");

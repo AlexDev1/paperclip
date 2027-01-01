@@ -3,11 +3,12 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, normalizeProjectUrlKey, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
+import { isTransientError } from "../api/errors";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -34,7 +35,14 @@ import { StarToggle } from "../components/StarToggle";
 import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
-import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import {
+  createProjectResponseOrder,
+  decodeProjectRouteSegment,
+  normalizeProjectRouteRef,
+  resolveProjectIdFromRoute,
+  resolveProjectRouteTail,
+  syncProjectRouteAfterRename,
+} from "./project-detail/project-route";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -52,22 +60,33 @@ import {
 } from "../hooks/useResourceMemberships";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { NotFoundPage } from "./NotFound";
+import { useConnectivity, useConnectivityStore } from "../lib/connectivity";
 
 /* ── Top-level tab types ── */
 
 type ProjectBaseTab = "list" | "plugin-operations" | "workspaces" | "configuration" | "budget";
 type ProjectPluginTab = `plugin:${string}`;
 type ProjectTab = ProjectBaseTab | ProjectPluginTab;
+type ArchiveProjectVariables = { archived: boolean; projectId: string; companyId?: string };
+
+// Query keys must remain unique when a project page unmounts and mounts again
+// while an earlier short-key directory lookup is still in flight.
+let projectRouteLookupSequence = 0;
+let activeProjectRoute: { owner: symbol; projectId: string | null; companyId: string | null } | null = null;
+
+function isOwnedActiveProjectRoute(owner: symbol, projectId: string, companyId?: string | null): boolean {
+  return activeProjectRoute?.owner === owner &&
+    activeProjectRoute.projectId === projectId &&
+    activeProjectRoute.companyId === (companyId ?? null);
+}
 
 function isProjectPluginTab(value: string | null): value is ProjectPluginTab {
   return typeof value === "string" && value.startsWith("plugin:");
 }
 
 function resolveProjectTab(pathname: string, projectId: string): ProjectTab | null {
-  const segments = pathname.split("/").filter(Boolean);
-  const projectsIdx = segments.indexOf("projects");
-  if (projectsIdx === -1 || segments[projectsIdx + 1] !== projectId) return null;
-  const tab = segments[projectsIdx + 2];
+  const tab = resolveProjectRouteTail(pathname, projectId)[0];
   if (tab === "overview") return "configuration";
   if (tab === "configuration") return "configuration";
   if (tab === "budget") return "budget";
@@ -338,6 +357,8 @@ export function ProjectDetail() {
     filter?: string;
   }>();
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
+  const connectivityStore = useConnectivityStore();
+  const { status: connectivityStatus } = useConnectivity();
   const workspace = useCoordinatorWorkspaceEnabled();
   const classicWorkspace = workspace.loaded && !workspace.enabled;
   const { closePanel } = usePanel();
@@ -346,18 +367,225 @@ export function ProjectDetail() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
-  const [fieldSaveStates, setFieldSaveStates] = useState<Partial<Record<ProjectConfigFieldKey, ProjectFieldSaveState>>>({});
+  const [fieldSaveStates, setFieldSaveStates] = useState<Record<string, ProjectFieldSaveState>>({});
   const [dismissedLeftProjectIds, setDismissedLeftProjectIds] = useState<Set<string>>(() => new Set());
-  const fieldSaveRequestIds = useRef<Partial<Record<ProjectConfigFieldKey, number>>>({});
-  const fieldSaveTimers = useRef<Partial<Record<ProjectConfigFieldKey, ReturnType<typeof setTimeout>>>>({});
-  const routeProjectRef = projectId ?? "";
+  const [browserRouteVisitVersion, setBrowserRouteVisitVersion] = useState(0);
+  const [routeRecoveryVersion, setRouteRecoveryVersion] = useState(0);
+  const [routeDirectoryCheck, setRouteDirectoryCheck] = useState<{
+    key: string;
+    status: "pending" | "resolved" | "confirmed-missing" | "error";
+    attempt: number;
+    recoveryNumber: number;
+    visitVersion: number;
+    projectId?: string;
+    projectUrlKey?: string;
+    needsFreshProjectRead?: boolean;
+    error?: unknown;
+  } | null>(null);
+  const currentBrowserRouteVisitVersionRef = useRef(browserRouteVisitVersion);
+  currentBrowserRouteVisitVersionRef.current = browserRouteVisitVersion;
+  const fieldSaveRequestIds = useRef<Record<string, number>>({});
+  const fieldSaveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const routeProjectRef = projectId ? normalizeProjectRouteRef(projectId) : "";
   const routeCompanyId = useMemo(() => {
     if (!companyPrefix) return null;
     const requestedPrefix = companyPrefix.toUpperCase();
     return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix)?.id ?? null;
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
-  const canFetchProject = routeProjectRef.length > 0 && (isUuidLike(routeProjectRef) || Boolean(lookupCompanyId));
+  const needsProjectKeyLookup = routeProjectRef.length > 0 && !isUuidLike(routeProjectRef);
+  const routeDirectoryCheckKey = needsProjectKeyLookup && lookupCompanyId
+    ? `${lookupCompanyId}:${normalizeProjectUrlKey(routeProjectRef)}`
+    : null;
+  const routeDirectoryNavigationRef = useRef<{ key: string; projectId: string } | null>(null);
+  const browserRouteSegments = window.location.pathname.split("/").filter(Boolean);
+  const browserProjectsIndex = browserRouteSegments.indexOf("projects");
+  const browserProjectSegment = browserProjectsIndex >= 0 ? browserRouteSegments[browserProjectsIndex + 1] : undefined;
+  // React Router exposes decoded params while window.location.pathname retains
+  // escapes. Decode the browser segment once so both route identity checks agree.
+  const browserProjectRef = browserProjectSegment
+    ? normalizeProjectRouteRef(decodeProjectRouteSegment(browserProjectSegment) ?? browserProjectSegment)
+    : undefined;
+  const browserCompanyPrefix = browserProjectsIndex > 0 ? browserRouteSegments[browserProjectsIndex - 1] : null;
+  const browserCompanyId = browserCompanyPrefix
+    ? companies.find((company) => company.issuePrefix.toUpperCase() === browserCompanyPrefix.toUpperCase())?.id
+    : lookupCompanyId;
+  const browserRouteDirectoryCheckKey = browserProjectRef && !isUuidLike(browserProjectRef) && browserCompanyId
+    ? `${browserCompanyId}:${normalizeProjectUrlKey(browserProjectRef)}`
+    : null;
+  const activeRouteDirectoryCheckKeyRef = useRef(routeDirectoryCheckKey);
+  const pendingRouteResolution = routeDirectoryNavigationRef.current;
+  if (pendingRouteResolution && routeDirectoryCheckKey === pendingRouteResolution.key) {
+    routeDirectoryNavigationRef.current = null;
+  } else if (pendingRouteResolution && browserRouteDirectoryCheckKey !== pendingRouteResolution.key) {
+    routeDirectoryNavigationRef.current = null;
+  }
+  activeRouteDirectoryCheckKeyRef.current = routeDirectoryNavigationRef.current?.key ?? browserRouteDirectoryCheckKey;
+  const routeDirectoryAttemptRef = useRef(0);
+  const routeResolutionOwnerVersionRef = useRef(0);
+  const activeRouteOwnerRef = useRef(Symbol("ProjectDetail route"));
+  const recoveryNumberRef = useRef(0);
+  const autoRetryUsedRef = useRef(false);
+  const routeDirectoryResolutionRef = useRef<{ key: string; projectId: string } | null>(null);
+  const observedRouteDirectoryCheckKeyRef = useRef<string | null>(null);
+  const observedBrowserRouteVisitVersionRef = useRef(browserRouteVisitVersion);
+  useEffect(() => {
+    const ownerVersion = ++routeResolutionOwnerVersionRef.current;
+    return () => {
+      if (routeResolutionOwnerVersionRef.current !== ownerVersion) return;
+      // Invalidate pending directory attempts before a late response can touch
+      // the detail cache. A new ProjectDetail instance gets its own owner and
+      // starts a fresh lookup through the normal route effect.
+      routeResolutionOwnerVersionRef.current += 1;
+      routeDirectoryAttemptRef.current += 1;
+    };
+  }, []);
+  const verifiedRouteProjectId = routeDirectoryCheck?.key === routeDirectoryCheckKey && routeDirectoryCheck.status === "resolved"
+    ? routeDirectoryCheck.projectId
+    : undefined;
+  const resolvedProjectId = needsProjectKeyLookup
+    ? verifiedRouteProjectId
+    : routeProjectRef;
+  const refreshDirectoryForRouteMiss = useCallback((
+    key: string,
+    routeRef = routeProjectRef,
+    options: { automatic?: boolean } = {},
+  ) => {
+    if (activeRouteDirectoryCheckKeyRef.current !== key || routeDirectoryResolutionRef.current?.key === key) return;
+    const attempt = ++routeDirectoryAttemptRef.current;
+    if (!options.automatic) autoRetryUsedRef.current = false;
+    const companyId = lookupCompanyId;
+    const recoveryNumber = recoveryNumberRef.current;
+    const visitVersion = browserRouteVisitVersion;
+    const owner = activeRouteOwnerRef.current;
+    const ownerVersion = routeResolutionOwnerVersionRef.current;
+    const ownsAttempt = () => attempt === routeDirectoryAttemptRef.current &&
+      activeRouteDirectoryCheckKeyRef.current === key &&
+      visitVersion === currentBrowserRouteVisitVersionRef.current &&
+      ownerVersion === routeResolutionOwnerVersionRef.current &&
+      activeProjectRoute?.owner === owner;
+    setRouteDirectoryCheck({ key, status: "pending", attempt, recoveryNumber, visitVersion });
+    const fetchFreshDirectory = async () => {
+      if (!companyId) return;
+      try {
+        // Keep route verification separate from the shared sidebar directory query:
+        // broad directory cancellation can restore cached data without a network read.
+        const projects = await queryClient.fetchQuery({
+          queryKey: ["project-route-resolution", companyId, normalizeProjectUrlKey(routeRef), ++projectRouteLookupSequence],
+          queryFn: ({ signal }) => projectsApi.list(companyId, { includeArchived: true, fresh: true, signal }),
+          staleTime: 0,
+          retry: false,
+        });
+        if (!ownsAttempt()) return;
+        const projectId = resolveProjectIdFromRoute(routeRef, projects);
+        if (projectId) {
+          const directoryProject = projects.find((project) => project.id === projectId)!;
+          const projectUrlKey = projectRouteRef(directoryProject);
+          const detailKey = [...queryKeys.projects.detail(projectId), companyId];
+          const cachedProject = queryClient.getQueryData<Project>(detailKey);
+          const needsFreshProjectRead = Boolean(cachedProject && projectRouteRef(cachedProject) !== projectUrlKey);
+          if (needsFreshProjectRead && ownsAttempt()) {
+            queryClient.removeQueries({ queryKey: detailKey, exact: true });
+          }
+          if (!ownsAttempt()) return;
+          routeDirectoryResolutionRef.current = { key, projectId };
+          setRouteDirectoryCheck({ key, status: "resolved", attempt, recoveryNumber, visitVersion, projectId, projectUrlKey, needsFreshProjectRead });
+          return;
+        }
+        if (!ownsAttempt()) return;
+        setRouteDirectoryCheck({ key, status: "confirmed-missing", attempt, recoveryNumber, visitVersion });
+      } catch (error) {
+        if (!ownsAttempt()) return;
+        setRouteDirectoryCheck({ key, status: "error", attempt, recoveryNumber, visitVersion, error });
+        return;
+      }
+    };
+    void fetchFreshDirectory();
+  }, [browserRouteVisitVersion, lookupCompanyId, queryClient, routeProjectRef]);
+  useEffect(() => connectivityStore.onRecover(() => {
+    recoveryNumberRef.current += 1;
+    // The counter is local to this route visit; changing it reevaluates a
+    // pending lookup as well as an error that arrived before recovery.
+    setRouteRecoveryVersion((version) => version + 1);
+  }), [connectivityStore]);
+  useEffect(() => {
+    const onBrowserRouteVisit = () => setBrowserRouteVisitVersion((version) => version + 1);
+    window.addEventListener("popstate", onBrowserRouteVisit);
+    return () => window.removeEventListener("popstate", onBrowserRouteVisit);
+  }, []);
+  useEffect(() => {
+    if (observedBrowserRouteVisitVersionRef.current !== browserRouteVisitVersion) {
+      observedBrowserRouteVisitVersionRef.current = browserRouteVisitVersion;
+      observedRouteDirectoryCheckKeyRef.current = routeDirectoryCheckKey;
+      if (routeDirectoryCheckKey) {
+        routeDirectoryResolutionRef.current = null;
+        refreshDirectoryForRouteMiss(routeDirectoryCheckKey, routeProjectRef);
+      }
+      return;
+    }
+    if (observedRouteDirectoryCheckKeyRef.current !== routeDirectoryCheckKey) {
+      observedRouteDirectoryCheckKeyRef.current = routeDirectoryCheckKey;
+      routeDirectoryAttemptRef.current += 1;
+      if (!routeDirectoryCheckKey) {
+        routeDirectoryResolutionRef.current = null;
+        if (routeDirectoryCheck) setRouteDirectoryCheck(null);
+        return;
+      }
+      if (routeDirectoryNavigationRef.current?.key !== routeDirectoryCheckKey) {
+        routeDirectoryResolutionRef.current = null;
+      }
+      if (routeDirectoryCheck?.key !== routeDirectoryCheckKey) {
+        refreshDirectoryForRouteMiss(routeDirectoryCheckKey, routeProjectRef);
+      }
+      return;
+    }
+    if (!routeDirectoryCheckKey) {
+      if (routeDirectoryCheck) setRouteDirectoryCheck(null);
+      return;
+    }
+    if (routeDirectoryCheck?.key === routeDirectoryCheckKey) return;
+    refreshDirectoryForRouteMiss(routeDirectoryCheckKey, routeProjectRef);
+  }, [
+    refreshDirectoryForRouteMiss,
+    routeProjectRef,
+    resolvedProjectId,
+    routeDirectoryCheck,
+    routeDirectoryCheckKey,
+    browserRouteVisitVersion,
+  ]);
+  useEffect(() => {
+    if (
+      routeDirectoryCheck?.status !== "error" ||
+      routeDirectoryCheck.key !== routeDirectoryCheckKey ||
+      routeDirectoryCheck.visitVersion !== browserRouteVisitVersion ||
+      routeDirectoryCheck.attempt !== routeDirectoryAttemptRef.current ||
+      connectivityStatus !== "online" ||
+      !isTransientError(routeDirectoryCheck.error) ||
+      recoveryNumberRef.current <= routeDirectoryCheck.recoveryNumber ||
+      autoRetryUsedRef.current
+    ) return;
+
+    // Claim the one retry before starting it so simultaneous recovery and
+    // manual Retry events cannot create two directory requests.
+    autoRetryUsedRef.current = true;
+    refreshDirectoryForRouteMiss(routeDirectoryCheck.key, routeProjectRef, { automatic: true });
+  }, [
+    browserRouteVisitVersion,
+    connectivityStatus,
+    routeRecoveryVersion,
+    refreshDirectoryForRouteMiss,
+    routeDirectoryCheck,
+    routeDirectoryCheckKey,
+    routeProjectRef,
+  ]);
+  const waitingForFreshRouteDirectory = Boolean(
+    routeDirectoryCheckKey &&
+    routeDirectoryCheck?.key !== routeDirectoryCheckKey,
+  ) || routeDirectoryCheck?.status === "pending";
+  const routeDirectoryVerified = !needsProjectKeyLookup || (
+    routeDirectoryCheck?.key === routeDirectoryCheckKey && routeDirectoryCheck.status === "resolved"
+  );
+  const canFetchProject = routeProjectRef.length > 0 && Boolean(resolvedProjectId) && routeDirectoryVerified;
   const activeRouteTab = routeProjectRef ? resolveProjectTab(location.pathname, routeProjectRef) : null;
   const pluginTabFromSearch = useMemo(() => {
     const tab = new URLSearchParams(location.search).get("tab");
@@ -366,20 +594,30 @@ export function ProjectDetail() {
   const activeTab = activeRouteTab ?? pluginTabFromSearch;
 
   const projectQuery = useQuery({
-    queryKey: [...queryKeys.projects.detail(routeProjectRef), lookupCompanyId ?? null],
-    queryFn: () => projectsApi.get(routeProjectRef, lookupCompanyId),
+    queryKey: [...queryKeys.projects.detail(resolvedProjectId ?? routeProjectRef), lookupCompanyId ?? null],
+    queryFn: ({ signal }) => projectsApi.get(resolvedProjectId ?? routeProjectRef, lookupCompanyId, { signal }),
     enabled: canFetchProject,
     // Canonicalizing the same project's URL must not unmount its edit form
-    // while the alias query loads. Never carry data into another company or project.
+    // while the alias query loads. The route key is not an identity: a short
+    // key can be reused after a rename, so only retain the resolved UUID.
     placeholderData: (previous) => previous &&
       previous.companyId === lookupCompanyId &&
-      (previous.id === routeProjectRef || projectRouteRef(previous) === routeProjectRef)
+      previous.id === resolvedProjectId
       ? previous
       : undefined,
   });
-  const { data: project, isLoading, error } = projectQuery;
+  const { data: projectData, isLoading, error } = projectQuery;
+  const projectDataMatchesRoute = projectData &&
+    projectData.companyId === lookupCompanyId &&
+    projectData.id === resolvedProjectId &&
+    !(routeDirectoryCheck?.key === routeDirectoryCheckKey && routeDirectoryCheck.needsFreshProjectRead && projectQuery.isPlaceholderData);
+  const project = routeDirectoryVerified && projectDataMatchesRoute ? projectData : undefined;
   const projectView = useQueryView(projectQuery);
-  const canonicalProjectRef = project ? projectRouteRef(project) : routeProjectRef;
+  const canonicalProjectRef = project
+    ? (needsProjectKeyLookup && routeDirectoryCheck?.key === routeDirectoryCheckKey
+      ? routeDirectoryCheck.projectUrlKey ?? projectRouteRef(project)
+      : projectRouteRef(project))
+    : routeProjectRef;
   const projectLookupRef = project?.id ?? routeProjectRef;
   const resolvedCompanyId = project?.companyId ?? selectedCompanyId;
   const membershipsQuery = useResourceMemberships(resolvedCompanyId);
@@ -448,6 +686,7 @@ export function ProjectDetail() {
   const workspaceTabReconnecting =
     workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
   const workspaceTabDecisionLoaded =
+    routeDirectoryVerified && project?.id === resolvedProjectId &&
     experimentalSettingsQuery.isFetched &&
     (!isolatedWorkspacesEnabled ||
       (!isWorkspaceTabIssuesLoading && !isWorkspaceTabExecutionWorkspacesLoading && !workspaceTabReconnecting));
@@ -464,18 +703,86 @@ export function ProjectDetail() {
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
 
   const [projectResponseOrder] = useState(createProjectResponseOrder);
-  // Save callbacks can outlive the render that started them; read the live route.
-  const liveRouteRef = useRef({ routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search });
-  liveRouteRef.current = { routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search };
+  // Save callbacks can outlive the render that started them; read the live route
+  // and project identity before applying route or UI effects.
+  const liveRouteRef = useRef({
+    routeProjectRef,
+    lookupCompanyId,
+    resolvedProjectId: resolvedProjectId ?? null,
+    projectId: project?.id ?? null,
+    companyId: project?.companyId ?? null,
+    pathname: location.pathname,
+    search: location.search,
+  });
+  liveRouteRef.current = {
+    routeProjectRef,
+    lookupCompanyId,
+    resolvedProjectId: resolvedProjectId ?? null,
+    projectId: project?.id ?? null,
+    companyId: project?.companyId ?? null,
+    pathname: location.pathname,
+    search: location.search,
+  };
+  const activeRouteProjectId = resolvedProjectId ?? null;
+  const activeRouteCompanyId = project?.companyId ?? lookupCompanyId ?? null;
+  useEffect(() => {
+    const owner = activeRouteOwnerRef.current;
+    activeProjectRoute = { owner, projectId: activeRouteProjectId, companyId: activeRouteCompanyId };
+    return () => {
+      if (activeProjectRoute?.owner === owner) activeProjectRoute = null;
+    };
+  }, [activeRouteCompanyId, activeRouteProjectId]);
 
-  const invalidateProject = (updated?: Project | null) => {
+  const isProjectArchiveForActiveRoute = (variables: ArchiveProjectVariables) => {
+    return isOwnedActiveProjectRoute(activeRouteOwnerRef.current, variables.projectId, variables.companyId);
+  };
+
+  const isProjectSaveForActiveRoute = (updated: Project) => {
     const route = liveRouteRef.current;
+    const companyId = updated.companyId ?? route.companyId ?? route.lookupCompanyId;
+    return route.resolvedProjectId === updated.id && route.projectId === updated.id &&
+      (!companyId || route.companyId === companyId) &&
+      isOwnedActiveProjectRoute(activeRouteOwnerRef.current, updated.id, companyId);
+  };
+
+  const invalidateProject = async (updated?: Project | null) => {
+    const route = liveRouteRef.current;
+    if (updated && !isProjectSaveForActiveRoute(updated)) {
+      const updatedCompanyId = updated.companyId ?? route.lookupCompanyId;
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(updated.id) });
+      if (updatedCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(updatedCompanyId) });
+      }
+      return null;
+    }
     // An older save response arriving after a newer one must not move the URL back or
     // refetch a route ref the newer rename replaced; the newer response handled both.
     const isLatestSave = !updated || projectResponseOrder.accept(updated.updatedAt);
     // A rename changes the name-derived URL key, so the old route ref would 404 on refetch.
     const redirected = updated && isLatestSave
-      ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
+      ? await syncProjectRouteAfterRename(queryClient, navigate, {
+          ...route,
+          updated,
+          canSyncRoute: () => isProjectSaveForActiveRoute(updated),
+          onRouteResolved: (companyId, routeRef) => {
+            if (!companyId) return;
+            const resolvedKey = `${companyId}:${normalizeProjectUrlKey(routeRef)}`;
+            // The rename already supplies an authoritative UUID for its new key.
+            // Supersede any lookup that raced with this save before publishing it.
+            routeDirectoryAttemptRef.current += 1;
+            routeDirectoryNavigationRef.current = { key: resolvedKey, projectId: updated.id };
+            activeRouteDirectoryCheckKeyRef.current = resolvedKey;
+            routeDirectoryResolutionRef.current = { key: resolvedKey, projectId: updated.id };
+            setRouteDirectoryCheck({
+              key: resolvedKey,
+              status: "resolved",
+              attempt: routeDirectoryAttemptRef.current,
+              recoveryNumber: recoveryNumberRef.current,
+              visitVersion: currentBrowserRouteVisitVersionRef.current,
+              projectId: updated.id,
+            });
+          },
+        })
       : false;
     if (!redirected && isLatestSave) {
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
@@ -489,34 +796,59 @@ export function ProjectDetail() {
   const updateProject = useMutation({
     mutationFn: (data: Record<string, unknown>) =>
       projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId),
-    onSuccess: (updated, data) => {
-      const notice = configurationWarningMessages(updated);
-      if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
-      invalidateProject(updated);
+    onSuccess: async (updated, data) => {
+      if (!isProjectSaveForActiveRoute(updated)) {
+        await invalidateProject(updated);
+        return;
+      }
+      await invalidateProject(updated);
+      if (isProjectSaveForActiveRoute(updated)) {
+        const notice = configurationWarningMessages(updated);
+        if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
+      }
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
     },
   });
 
   const archiveProject = useMutation({
-    mutationFn: (archived: boolean) =>
+    mutationFn: ({ archived, projectId, companyId }: ArchiveProjectVariables) =>
       projectsApi.update(
-        projectLookupRef,
+        projectId,
         { archivedAt: archived ? new Date().toISOString() : null },
-        resolvedCompanyId ?? lookupCompanyId,
+        companyId,
       ),
-    onSuccess: (updatedProject, archived) => {
-      invalidateProject(archived ? null : updatedProject);
-      const name = updatedProject?.name ?? project?.name ?? "Project";
-      if (archived) {
+    onSuccess: async (updatedProject, variables) => {
+      const detailKey = [...queryKeys.projects.detail(updatedProject.id), variables.companyId ?? null];
+      await queryClient.cancelQueries({ queryKey: detailKey });
+      queryClient.setQueryData<Project>(detailKey, (current) => {
+        // API JSON timestamps are strings at runtime even though the shared
+        // Project contract models them as Dates. Parse both forms defensively
+        // so the archive response always reaches the detail cache.
+        const currentTime = current?.updatedAt
+          ? Date.parse(String(current.updatedAt))
+          : Number.NEGATIVE_INFINITY;
+        const updatedTime = Date.parse(String(updatedProject.updatedAt));
+        return current && Number.isFinite(currentTime) && Number.isFinite(updatedTime) && currentTime > updatedTime
+          ? current
+          : updatedProject;
+      });
+      if (variables.companyId) {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(variables.companyId) });
+      }
+      const stillActive = isProjectArchiveForActiveRoute(variables);
+      if (!stillActive) return;
+      const name = updatedProject?.name ?? "Project";
+      if (variables.archived) {
         pushToast({ title: `"${name}" has been archived`, tone: "success" });
         navigate("/dashboard");
       } else {
         pushToast({ title: `"${name}" has been unarchived`, tone: "success" });
       }
     },
-    onError: (_, archived) => {
+    onError: (_, variables) => {
+      if (!isProjectArchiveForActiveRoute(variables)) return;
       pushToast({
-        title: archived ? "Failed to archive project" : "Failed to unarchive project",
+        title: variables.archived ? "Failed to archive project" : "Failed to unarchive project",
         tone: "error",
       });
     },
@@ -545,38 +877,38 @@ export function ProjectDetail() {
   }, [setBreadcrumbs, project, routeProjectRef]);
 
   useEffect(() => {
-    if (!project) return;
+    if (!project || (needsProjectKeyLookup && !routeDirectoryVerified)) return;
     if (routeProjectRef === canonicalProjectRef && !location.pathname.endsWith("/overview")) return;
     if (isProjectPluginTab(activeTab)) {
       navigate(`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(activeTab)}`, { replace: true });
       return;
     }
     if (activeTab === "configuration") {
-      navigate(`/projects/${canonicalProjectRef}/configuration`, { replace: true });
+      navigate(`/projects/${canonicalProjectRef}/configuration${location.search}`, { replace: true });
       return;
     }
     if (activeTab === "budget") {
-      navigate(`/projects/${canonicalProjectRef}/budget`, { replace: true });
+      navigate(`/projects/${canonicalProjectRef}/budget${location.search}`, { replace: true });
       return;
     }
     if (activeTab === "plugin-operations") {
-      navigate(`/projects/${canonicalProjectRef}/plugin-operations`, { replace: true });
+      navigate(`/projects/${canonicalProjectRef}/plugin-operations${location.search}`, { replace: true });
       return;
     }
     if (activeTab === "workspaces") {
-      navigate(`/projects/${canonicalProjectRef}/workspaces`, { replace: true });
+      navigate(`/projects/${canonicalProjectRef}/workspaces${location.search}`, { replace: true });
       return;
     }
     if (activeTab === "list") {
       if (filter) {
-        navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
+        navigate(`/projects/${canonicalProjectRef}/issues/${filter}${location.search}`, { replace: true });
         return;
       }
-      navigate(`/projects/${canonicalProjectRef}/issues`, { replace: true });
+      navigate(`/projects/${canonicalProjectRef}/issues${location.search}`, { replace: true });
       return;
     }
-    navigate(`/projects/${canonicalProjectRef}`, { replace: true });
-  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate, location.pathname]);
+    navigate(`/projects/${canonicalProjectRef}${location.search}`, { replace: true });
+  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate, location.pathname, location.search]);
 
   useEffect(() => {
     closePanel();
@@ -601,40 +933,51 @@ export function ProjectDetail() {
     };
   }, []);
 
-  const setFieldState = useCallback((field: ProjectConfigFieldKey, state: ProjectFieldSaveState) => {
-    setFieldSaveStates((current) => ({ ...current, [field]: state }));
+  const setFieldState = useCallback((saveKey: string, state: ProjectFieldSaveState) => {
+    setFieldSaveStates((current) => ({ ...current, [saveKey]: state }));
   }, []);
 
-  const scheduleFieldReset = useCallback((field: ProjectConfigFieldKey, delayMs: number) => {
-    const existing = fieldSaveTimers.current[field];
+  const scheduleFieldReset = useCallback((saveKey: string, delayMs: number) => {
+    const existing = fieldSaveTimers.current[saveKey];
     if (existing) clearTimeout(existing);
-    fieldSaveTimers.current[field] = setTimeout(() => {
+    fieldSaveTimers.current[saveKey] = setTimeout(() => {
       setFieldSaveStates((current) => {
         const next = { ...current };
-        delete next[field];
+        delete next[saveKey];
         return next;
       });
-      delete fieldSaveTimers.current[field];
+      delete fieldSaveTimers.current[saveKey];
     }, delayMs);
   }, []);
 
   const updateProjectField = useCallback(async (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
-    const requestId = (fieldSaveRequestIds.current[field] ?? 0) + 1;
-    fieldSaveRequestIds.current[field] = requestId;
-    setFieldState(field, "saving");
+    const saveKey = `${resolvedCompanyId ?? lookupCompanyId ?? ""}:${projectLookupRef}:${field}`;
+    const requestId = (fieldSaveRequestIds.current[saveKey] ?? 0) + 1;
+    fieldSaveRequestIds.current[saveKey] = requestId;
+    setFieldState(saveKey, "saving");
     try {
       const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
-      const notice = configurationWarningMessages(updated);
-      if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
-      invalidateProject(updated);
+      if (!isProjectSaveForActiveRoute(updated)) {
+        await invalidateProject(updated);
+        if (fieldSaveRequestIds.current[saveKey] === requestId) {
+          setFieldState(saveKey, "saved");
+          scheduleFieldReset(saveKey, 1800);
+        }
+        return;
+      }
+      await invalidateProject(updated);
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
-      if (fieldSaveRequestIds.current[field] !== requestId) return;
-      setFieldState(field, "saved");
-      scheduleFieldReset(field, 1800);
+      if (fieldSaveRequestIds.current[saveKey] !== requestId) return;
+      setFieldState(saveKey, "saved");
+      scheduleFieldReset(saveKey, 1800);
+      if (isProjectSaveForActiveRoute(updated)) {
+        const notice = configurationWarningMessages(updated);
+        if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
+      }
     } catch (error) {
-      if (fieldSaveRequestIds.current[field] !== requestId) return;
-      setFieldState(field, "error");
-      scheduleFieldReset(field, 3000);
+      if (fieldSaveRequestIds.current[saveKey] !== requestId) return;
+      setFieldState(saveKey, "error");
+      scheduleFieldReset(saveKey, 3000);
       throw error;
     }
   }, [invalidateProject, lookupCompanyId, projectLookupRef, pushToast, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
@@ -688,6 +1031,37 @@ export function ProjectDetail() {
     },
   });
 
+  if (routeDirectoryCheck?.key === routeDirectoryCheckKey && routeDirectoryCheck.status === "error") {
+    return <QueryErrorState
+      error={routeDirectoryCheck.error}
+      action="find this project"
+      onRetry={() => routeDirectoryCheckKey && refreshDirectoryForRouteMiss(routeDirectoryCheckKey, routeProjectRef)}
+      retrying={false}
+    />;
+  }
+  if (routeDirectoryCheck?.key === routeDirectoryCheckKey && routeDirectoryCheck.status === "confirmed-missing") {
+    return <NotFoundPage scope="board" />;
+  }
+  if (
+    isLoading ||
+    projectView.kind === "reconnecting" ||
+    waitingForFreshRouteDirectory
+  ) return <PageSkeleton variant="detail" />;
+  if (needsProjectKeyLookup && !lookupCompanyId) return <PageSkeleton variant="detail" />;
+  if (needsProjectKeyLookup && !resolvedProjectId) return <NotFoundPage scope="board" />;
+  if (projectView.kind === "error") {
+    return <QueryErrorState size="page" error={error} action="load this project" onRetry={projectView.retry} retrying={projectView.isFetching} />;
+  }
+  if (!project) return null;
+
+  // Normalize accepted UUID routes after the project has been confirmed so
+  // server UUID casing cannot leave the route/detail identity mismatched.
+  if (isUuidLike(projectId) && projectId !== routeProjectRef) {
+    const tail = resolveProjectRouteTail(location.pathname, projectId!);
+    const tailPath = tail.length > 0 ? `/${tail.join("/")}` : "";
+    return <Navigate to={`/projects/${routeProjectRef}${tailPath}${location.search}`} replace />;
+  }
+
   if (pluginTabFromSearch && !activePluginTab && !error) {
     if (!pluginTabDecisionLoaded) {
       return <PageSkeleton variant="detail" />;
@@ -699,12 +1073,13 @@ export function ProjectDetail() {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
-  // Redirect bare /projects/:id to cached tab or default /issues
+  // Restore a bare project's saved tab only after its short key has been
+  // resolved from the fresh company directory and its detail is loaded.
+  // Until then `project` can be absent or can belong to the route we came from;
+  // redirecting at that point loses the saved tab or navigates with stale data.
   if (routeProjectRef && activeTab === null) {
     let cachedTab: string | null = null;
-    if (project?.id) {
-      try { cachedTab = localStorage.getItem(`paperclip:project-tab:${project.id}`); } catch {}
-    }
+    try { cachedTab = localStorage.getItem(`paperclip:project-tab:${project.id}`); } catch {}
     if (cachedTab === "overview") {
       return <Navigate to={`/projects/${canonicalProjectRef}/configuration`} replace />;
     }
@@ -714,7 +1089,7 @@ export function ProjectDetail() {
     if (cachedTab === "budget") {
       return <Navigate to={`/projects/${canonicalProjectRef}/budget`} replace />;
     }
-    if (cachedTab === "plugin-operations" && project?.managedByPlugin) {
+    if (cachedTab === "plugin-operations" && project.managedByPlugin) {
       return <Navigate to={`/projects/${canonicalProjectRef}/plugin-operations`} replace />;
     }
     if (cachedTab === "workspaces" && workspaceTabDecisionLoaded && showWorkspacesTab) {
@@ -729,11 +1104,6 @@ export function ProjectDetail() {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
-  if (isLoading || projectView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
-  if (projectView.kind === "error") {
-    return <QueryErrorState size="page" error={error} action="load this project" onRetry={projectView.retry} retrying={projectView.isFetching} />;
-  }
-  if (!project) return null;
   const showLeftProjectNotice =
     classicWorkspace && projectMembershipState === "left" && !dismissedLeftProjectIds.has(project.id);
   const projectMembershipPending =
@@ -950,9 +1320,15 @@ export function ProjectDetail() {
             project={project}
             onUpdate={(data) => updateProject.mutate(data)}
             onFieldUpdate={updateProjectField}
-            getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
-            onArchive={(archived) => archiveProject.mutate(archived)}
-            archivePending={archiveProject.isPending}
+            getFieldSaveState={(field) => fieldSaveStates[`${resolvedCompanyId ?? lookupCompanyId ?? ""}:${projectLookupRef}:${field}`] ?? "idle"}
+            onArchive={(archived) => archiveProject.mutate({
+              archived,
+              projectId: projectLookupRef,
+              companyId: resolvedCompanyId ?? lookupCompanyId,
+            })}
+            archivePending={archiveProject.isPending &&
+              archiveProject.variables?.projectId === projectLookupRef &&
+              archiveProject.variables?.companyId === (resolvedCompanyId ?? lookupCompanyId)}
           />
         </div>
       )}
