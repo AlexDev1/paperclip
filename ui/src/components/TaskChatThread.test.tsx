@@ -37,6 +37,8 @@ import * as runAnswerVisibility from "@/lib/run-answer-visibility";
 
 const transcriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
+  errorsByRun: new Map(),
+  retry: vi.fn(),
   isInitialHydrating: false,
   hydratedRunIds: undefined as Set<string> | undefined,
   truncatedRunIds: new Set<string>(),
@@ -44,6 +46,7 @@ const transcriptState = vi.hoisted(() => ({
 const nativeTranscriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
   errorsByRun: new Map(),
+  retry: vi.fn(),
   hydratedRunIds: undefined as Set<string> | undefined,
   terminalHydratedRunIds: undefined as Set<string> | undefined,
 }));
@@ -53,7 +56,12 @@ const transcriptHookRuns = vi.hoisted(() => ({
   native: [] as unknown[][],
 }));
 const sidebarState = vi.hoisted(() => ({ isMobile: false }));
-const planState = vi.hoisted(() => ({ data: null as IssueDocument | null }));
+const planState = vi.hoisted(() => ({
+  data: null as IssueDocument | null,
+  error: null as Error | null,
+  isError: false,
+  refetch: vi.fn(),
+}));
 const DIRECT_ADAPTER_TYPES = [
   "codex_local",
   "claude_local",
@@ -71,6 +79,8 @@ vi.mock("@/components/transcript/useLiveRunTranscripts", () => ({
     transcriptHookRuns.legacyReadLimits.push(logReadLimitBytes);
     return {
       transcriptByRun: new Map(transcriptState.transcriptByRun),
+      errorsByRun: new Map(transcriptState.errorsByRun),
+      retry: transcriptState.retry,
       isInitialHydrating: transcriptState.isInitialHydrating,
       hydratedRunIds: transcriptState.hydratedRunIds,
       truncatedRunIds: transcriptState.truncatedRunIds,
@@ -83,6 +93,7 @@ vi.mock("@/components/transcript/useNativeRunTranscripts", () => ({
     return {
       transcriptByRun: new Map(nativeTranscriptState.transcriptByRun),
       errorsByRun: new Map(nativeTranscriptState.errorsByRun),
+      retry: nativeTranscriptState.retry,
       hydratedRunIds: nativeTranscriptState.hydratedRunIds,
       terminalHydratedRunIds: nativeTranscriptState.terminalHydratedRunIds ??
         new Set(runs.filter((run) => run.status !== "running" && run.status !== "queued").map((run) => run.id)),
@@ -137,11 +148,14 @@ let queryClient: QueryClient;
 beforeEach(() => {
   localStorage.clear();
   transcriptState.transcriptByRun.clear();
+  transcriptState.errorsByRun.clear();
+  transcriptState.retry.mockReset();
   transcriptState.isInitialHydrating = false;
   transcriptState.hydratedRunIds = undefined;
   transcriptState.truncatedRunIds.clear();
   nativeTranscriptState.transcriptByRun.clear();
   nativeTranscriptState.errorsByRun.clear();
+  nativeTranscriptState.retry.mockReset();
   nativeTranscriptState.hydratedRunIds = undefined;
   nativeTranscriptState.terminalHydratedRunIds = undefined;
   transcriptHookRuns.legacy.length = 0;
@@ -149,6 +163,9 @@ beforeEach(() => {
   transcriptHookRuns.native.length = 0;
   sidebarState.isMobile = false;
   planState.data = null;
+  planState.error = null;
+  planState.isError = false;
+  planState.refetch.mockReset();
   streamlinedState.enabled = true;
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -4974,6 +4991,88 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     show("user-board", "issue-2");
     expect(takeover()).not.toBeNull();
   });
+});
+
+it("keeps the readable task thread quiet when the optional plan read is forbidden", async () => {
+  const comments = createLongThreadComments();
+  planState.error = new ApiError("Forbidden", 403, { error: "Forbidden" });
+  planState.isError = true;
+  render(<TaskChatThread issueId="readable-task" comments={comments} onAdd={async () => {}} />);
+  await settleThreadLayout();
+
+  expect(container.textContent).toContain("Thread message 4");
+  expect(container.textContent).not.toContain("Some task history could not be loaded.");
+  expect(container.querySelector('button')?.textContent).not.toBe("Retry");
+});
+
+it("keeps a real optional plan failure visible and retries it from the mounted thread", async () => {
+  planState.error = new ApiError("Plan service failed", 500, { error: "internal_error" });
+  planState.isError = true;
+  render(<TaskChatThread issueId="readable-task" comments={createLongThreadComments()} onAdd={async () => {}} />);
+  await settleThreadLayout();
+
+  expect(container.textContent).toContain("Thread message 4");
+  expect(container.textContent).toContain("Some task history could not be loaded.");
+  const retry = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Retry");
+  expect(retry).toBeDefined();
+  await act(async () => { retry!.click(); });
+  expect(planState.refetch).toHaveBeenCalledOnce();
+});
+
+it("keeps collection failures actionable and retries the active comment collection", async () => {
+  const retryCollection = vi.fn();
+  render(<TaskChatThread issueId="readable-task" comments={createLongThreadComments()} onAdd={async () => {}}
+    initialHistoryError onRetryInitialHistory={retryCollection} />);
+  await settleThreadLayout();
+
+  expect(container.textContent).toContain("Thread message 4");
+  expect(container.textContent).toContain("Some task history could not be loaded.");
+  const retry = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Retry");
+  expect(retry).toBeDefined();
+  await act(async () => { retry!.click(); });
+  expect(retryCollection).toHaveBeenCalledOnce();
+});
+
+it("retries an earlier-comments failure from the mounted conversation", async () => {
+  const retryEarlier = vi.fn();
+  render(<TaskChatThread issueId="readable-task" comments={createLongThreadComments()} onAdd={async () => {}}
+    scrollingHistory={{ hasMore: true, loading: false, error: true, load: retryEarlier }} />);
+  await settleThreadLayout();
+
+  expect(container.textContent).toContain("Thread message 4");
+  expect(container.textContent).toContain("Earlier messages couldn’t load.");
+  const retry = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Retry");
+  expect(retry).toBeDefined();
+  await act(async () => { retry!.click(); });
+  expect(retryEarlier).toHaveBeenCalledOnce();
+});
+
+it.each(["legacy", "native"] as const)("retries a failed %s transcript from the mounted conversation", async runtimeMode => {
+  const runId = `${runtimeMode}-history-failure`;
+  const linkedRun = runtimeMode === "native"
+    ? { runId, runtimeMode: "native" as const, status: "succeeded", agentId: "agent-1", adapterType: "paperclip_runner",
+        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z" }
+    : { runId, runtimeMode: "legacy" as const, status: "succeeded", agentId: "agent-1", adapterType: "claude_local",
+        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z" };
+  if (runtimeMode === "native") {
+    nativeTranscriptState.errorsByRun.set(runId, { message: "Events unavailable", failedAt: "2026-08-25T18:00:00.000Z" });
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set([runId]);
+  } else {
+    transcriptState.errorsByRun.set(runId, new Error("Transcript unavailable"));
+    transcriptState.hydratedRunIds = new Set([runId]);
+  }
+
+  render(<TaskChatThread issueId="readable-task" comments={createLongThreadComments()} linkedRuns={[linkedRun] as never}
+    onAdd={async () => {}} />);
+  await settleThreadLayout();
+
+  expect(container.textContent).toContain("Thread message 4");
+  expect(container.textContent).toContain("Some task history could not be loaded.");
+  const retry = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Retry");
+  expect(retry).toBeDefined();
+  await act(async () => { retry!.click(); });
+  expect(runtimeMode === "native" ? nativeTranscriptState.retry : transcriptState.retry).toHaveBeenCalledOnce();
 });
 
 describe("TaskChatThread pending card takeover state", () => {

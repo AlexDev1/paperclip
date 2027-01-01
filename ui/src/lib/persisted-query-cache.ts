@@ -1,4 +1,4 @@
-import { dehydrate, hashKey, hydrate, type DehydratedState, type Query, type QueryClient } from "@tanstack/react-query";
+import { dehydrate, hashKey, hydrate, type DehydratedState, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { classifyError, isTransientError } from "@/api/errors";
 import { detachInflightGets } from "@/api/client";
 import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./cached-session";
@@ -15,7 +15,7 @@ const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 const REVISION_PREFIX = "paperclip:query-cache-revision:";
 type HistoryStamp = { readonly controller: object; readonly epoch: number; readonly position: number };
 type HistoryGuard = { sameSession: boolean; denied: boolean; order: "none" | "after" | "beforeOrEqual" | "unknown" };
-type Controller = { clear: () => void; dispose?: () => void; open?: (issueId: string) => void; historyAliases: Map<string, Set<string>>; historyLinks: Map<string, Set<string>>; history: { epoch: number; position: number; denied: Map<string, number>; lastDenied: Map<string, number>; unknownDenied: Set<string> } };
+type Controller = { clear: () => void; dispose?: () => void; open?: (issueId: string) => void; recordManualHistoryDenial?: (issueRef: string, error: unknown) => void; historyAliases: Map<string, Set<string>>; historyLinks: Map<string, Set<string>>; history: { epoch: number; position: number; denied: Map<string, number>; lastDenied: Map<string, number>; unknownDenied: Set<string> } };
 const controllers = new WeakMap<QueryClient, Controller>();
 const historyKey = (companyId: string, ref: string) => `${companyId.toLowerCase()}\0${ref.toLowerCase()}`;
 
@@ -126,6 +126,43 @@ export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
     case "interactions": case "attachments": case "live-runs": case "active-run": case "work-products": return rest.length === 0 ? ref : null;
     default: return null;
   }
+}
+
+/** Returns proven task-local alias refs cached by the active history controller. */
+export function getKnownIssueHistoryAliases(client: QueryClient, issueRef: string): readonly string[] {
+  const controller = controllers.get(client);
+  if (!controller) return [];
+  const lowerRef = issueRef.toLowerCase();
+  if (controller.history.unknownDenied.has(lowerRef)) return [];
+  const aliases = new Set<string>();
+  const suffix = `\0${lowerRef}`;
+  for (const [key, linked] of controller.historyLinks) {
+    if (!key.endsWith(suffix)) continue;
+    for (const alias of linked) aliases.add(alias);
+  }
+  return [...aliases];
+}
+
+/** Returns whether history for `issueRef` has a recorded refusal in this controller. */
+export function hasRecordedHistoryRefusal(client: QueryClient, issueRef: string): boolean {
+  const controller = controllers.get(client);
+  if (!controller) return false;
+  const lowerRef = issueRef.toLowerCase();
+  if (controller.history.unknownDenied.has(lowerRef)) return true;
+  const refs = new Set<string>([lowerRef, ...getKnownIssueHistoryAliases(client, lowerRef)]);
+  for (const key of controller.history.denied.keys()) {
+    const sep = key.indexOf("\0");
+    if (sep >= 0 && refs.has(key.slice(sep + 1))) return true;
+  }
+  return false;
+}
+
+/** A successful snapshot is confirmed only after this client has read it, not while it is being restored. */
+export function isConfirmedQueryRead(client: QueryClient, queryKey: QueryKey): boolean {
+  const query = client.getQueryCache().find({ queryKey, exact: true });
+  return query?.state.status === "success"
+    && query.state.data !== undefined
+    && !isRestoredSavedRead(client, query.queryKey);
 }
 
 function commentRefForQuery(key: readonly unknown[]): string | null {
@@ -280,6 +317,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   const sessionReads = new WeakMap<Query, { epoch: number; clear: string | null; userId: string | null; revisions: Map<string, string | null> }>();
   const visits = new Map<string, number>();
   const deniedIssues = new Set<string>();
+  const deniedDetails = new Set<string>();
   const confirmedDetails = new WeakSet<Query>();
   const confirmedDetailHashes = new Set<string>();
   // History denial removes only saved chat windows; core issue data stays usable.
@@ -316,6 +354,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     sessionEpoch += 1;
     history.epoch += 1; history.denied.clear(); history.lastDenied.clear(); history.unknownDenied.clear();
     deniedChatRefs.clear();
+    deniedDetails.clear();
     historyAliases.clear();
     historyLinks.clear();
     cancelTimer();
@@ -343,6 +382,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     sessionEpoch += 1;
     history.epoch += 1; history.denied.clear(); history.lastDenied.clear(); history.unknownDenied.clear();
     deniedChatRefs.clear();
+    deniedDetails.clear();
     historyAliases.clear();
     historyLinks.clear();
     visits.clear();
@@ -459,9 +499,13 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       }
       return !deniedIssues.has(chatRef.toLowerCase()) && !deniedChatRefs.has(chatRef.toLowerCase());
     }
-    return !(query.queryKey[0] === "issues" && query.queryKey[1] === "detail"
-      && !confirmedDetails.has(query as Query) && !confirmedDetailHashes.has(hashKey(query.queryKey))
-      && issueRefs(query).some(id => deniedIssues.has(id)));
+    if (query.queryKey[0] === "issues" && query.queryKey[1] === "detail") {
+      const refs = issueRefs(query);
+      if (query.queryKey.length === 3 && refs.some(id => deniedDetails.has(id))) return false;
+      if (!confirmedDetails.has(query as Query) && !confirmedDetailHashes.has(hashKey(query.queryKey))
+        && refs.some(id => deniedIssues.has(id))) return false;
+    }
+    return true;
   };
   const scrubIssueRows = (data: unknown, deniedRefs: Set<string>, companyId: string): unknown => {
     const matches = (row: unknown) => {
@@ -577,6 +621,14 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     const entries = readSaved(userId);
     const companies = approvedCompanies(userId, entries);
     const knownTasks = taskCompaniesOf([...client.getQueryCache().getAll(), ...entries.flatMap(entry => entry.state.queries)]);
+    // A history refusal can evict an unconfirmed core projection. Carry forward
+    // uniquely proven company ownership from historyAliases so a subsequent
+    // fresh 200 recent window can still persist in its company envelope.
+    for (const [ref, aliasCompanies] of historyAliases) {
+      if (knownTasks.has(ref) || history.unknownDenied.has(ref)) continue;
+      const matching = [...aliasCompanies].filter(company => companies.includes(company));
+      if (matching.length === 1) knownTasks.set(ref, matching[0]!);
+    }
     const recentAllowed = (query: Query) => {
       if (!(query.queryKey[0] === "issues" && query.queryKey[1] === "comments"
         && query.queryKey.length === 4 && query.queryKey[3] === "recent")) return allowedIssue(query);
@@ -763,7 +815,20 @@ export function startPersistedQueryCache(client: QueryClient, options: {
         return typeof company === "string" && company && typeof id === "string" && id
           ? [`${company.toLowerCase()}\0${id.toLowerCase()}`] : [];
       }));
-      for (const company of historyAliases.get(ref ?? "") ?? []) owners.add(`${company.toLowerCase()}\0${ref}`);
+      // Only fall back to historyAliases when no detail record currently
+      // maps this ref; otherwise a known identifier (e.g. PAP-1) would get
+      // paired with both (company, uuid) and (company, identifier) and falsely
+      // look ambiguous!
+      if (owners.size === 0) {
+        for (const company of historyAliases.get(ref ?? "") ?? []) owners.add(`${company.toLowerCase()}\0${ref}`);
+      } else {
+        for (const company of historyAliases.get(ref ?? "") ?? []) {
+          const lower = company.toLowerCase();
+          if (![...owners].some(o => o.startsWith(`${lower}\0`))) {
+            owners.add(`${lower}\0${ref}`);
+          }
+        }
+      }
       const companies = new Set([...owners].map(owner => owner.split("\0", 1)[0]!));
       historyReads.set(event.query, { epoch: history.epoch, position: ++history.position,
         companyId: owners.size === 1 && companies.size === 1 ? [...companies][0]! : null, ambiguous: owners.size !== 1 });
@@ -839,7 +904,10 @@ export function startPersistedQueryCache(client: QueryClient, options: {
         confirmedDetailHashes.add(event.query.queryHash);
         // A successful core read restores task access; it never proves history access.
         // History refusals are cleared only by a later standalone collection read.
-        for (const id of issueRefs(event.query)) deniedIssues.delete(id);
+        for (const id of issueRefs(event.query)) {
+          deniedIssues.delete(id);
+          if (event.query.queryKey.length === 3) deniedDetails.delete(id);
+        }
       }
       if (collectionRef) {
         const read = historyReads.get(event.query);
@@ -860,6 +928,9 @@ export function startPersistedQueryCache(client: QueryClient, options: {
             const deniedAt = history.denied.get(key);
             if (deniedAt !== undefined && read.position > deniedAt) history.denied.delete(key);
             if (read.position > (history.lastDenied.get(key) ?? 0)) deniedChatRefs.delete(ref);
+            // Also clear the refusal on proven aliases of the same task once a
+            // fresh standalone collection read succeeds after the denial? No:
+            // CMP-3941 clears only `ref` itself; keep that exact behavior!
           }
         }
       }
@@ -875,8 +946,31 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const userId = owner ?? userIdOf(client.getQueryData(queryKeys.auth.session));
       const saved = userId ? readSaved(userId) : [];
       const refusal = classifyError(event.action.error);
+      const issueReadDenied = issueDetail && ["auth", "forbidden", "not_found"].includes(refusal);
+      const fullDetailDenied = issueReadDenied && event.query.queryKey.length === 3;
+      const relatedDetailQueries = issueReadDenied ? client.getQueryCache().getAll().filter(query =>
+        query.queryKey[0] === "issues" && query.queryKey[1] === "detail"
+        && (query.queryKey.length === 3 || (query.queryKey.length === 4 && query.queryKey[3] === "core"))
+        && issueRefs(query).some(id => issueRefs(event.query).includes(id))
+      ) : [];
+      const hasConfirmedReadableCore = fullDetailDenied && relatedDetailQueries.some(query =>
+        query.queryKey[3] === "core" && isConfirmedQueryRead(client, query.queryKey));
+      const hasPendingCore = fullDetailDenied && relatedDetailQueries.some(query =>
+        query.queryKey[3] === "core" && query.state.fetchStatus !== "idle");
+      if (fullDetailDenied) {
+        const deniedIds = new Set(issueRefs(event.query));
+        for (const id of deniedIds) deniedDetails.add(id);
+        for (const query of client.getQueryCache().getAll()) {
+          if (query.queryKey[0] === "issues" && query.queryKey[1] === "detail"
+            && query.queryKey.length === 3 && issueRefs(query).some(id => deniedIds.has(id))) {
+            confirmedDetails.delete(query);
+            confirmedDetailHashes.delete(query.queryHash);
+            query.setState({ data: undefined, dataUpdatedAt: 0, error: event.action.error, status: "error", fetchStatus: "idle" });
+          }
+        }
+      }
       const revokesTask = issueDetail
-        ? ["auth", "forbidden", "not_found"].includes(refusal)
+        ? issueReadDenied && !(fullDetailDenied && (hasConfirmedReadableCore || hasPendingCore))
         : !commentRef && chatRef !== null && (["auth", "forbidden"].includes(refusal) || (refusal === "not_found" && event.query.queryKey[1] === "comments"));
       const refusesHistory = (commentWindow || commentPages || (commentRef !== null && commentKey[3] === "earlier"))
         && ["auth", "forbidden", "not_found"].includes(refusal);

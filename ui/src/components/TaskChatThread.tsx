@@ -193,6 +193,10 @@ function normalizedMessageText(value: string | null | undefined): string {
   return (value ?? "").trim().replace(/\s+/g, " ");
 }
 
+function isExpectedOptionalReadDenial(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "status" in error && error.status === 403;
+}
+
 function formatResourceBytes(value: number): string {
   if (value < 1024) return `${value} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
@@ -593,7 +597,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const {
     data: planDocument,
     isLoading: planLoading,
-    isError: planError,
+    error: planError,
     refetch: retryPlan,
   } = useIssuePlanDocument(issueId);
   const interactions = useMemo(() => storedInteractions?.filter(
@@ -3363,7 +3367,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
   const historyError =
     initialHistoryError ||
-    planError ||
+    (Boolean(planError) && !isExpectedOptionalReadDenial(planError)) ||
     runs.some((run) =>
       run.runtimeMode === "native"
         ? nativeTranscriptErrorsByRun.has(run.id) &&
