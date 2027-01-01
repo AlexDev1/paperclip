@@ -165,6 +165,40 @@ pnpm build
 `node scripts/typecheck-low-memory.mjs` instead of `pnpm -r typecheck`. See
 "Typecheck memory" in `doc/test-infrastructure.md`.
 
+### Постоянная KVM для локальных тестов Paperclip
+
+На хосте `dev-work` используй выделенную ВМ `paperclip-linux` для Linux-тестов
+Runner, которым нужны Bubblewrap и сетевые пространства имён. Если хост
+возвращает `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`,
+повтори затронутый набор в этой ВМ. Не отключай изоляцию и не меняй защиту
+хоста. ВМ `axon-pm-linux` принадлежит другому проекту.
+
+ВМ и её диск постоянные. Не удаляй и не пересоздавай их при уборке.
+Инструкция по обновлению тестовой копии лежит в
+`~/.local/share/axon-test-vm/paperclip-linux/README.md`. Проверь исходное
+состояние ВМ. Если она остановлена, запусти её и дождись доступности SSH.
+
+```sh
+vm="$HOME/.local/share/axon-test-vm/paperclip-linux/vm"
+"$vm" status
+# Только для остановленной ВМ
+"$vm" start
+"$vm" ssh 'hostname && bwrap --unshare-all --ro-bind / / -- /bin/true'
+```
+
+Перед запуском сверь ревизию и зависимости в госте с проверяемой версией.
+Не переноси секреты, домашний каталог, данные рабочего экземпляра или чужие
+рабочие копии. Для проверки изоляции команд выполни команду из корня репозитория.
+
+```sh
+test "$(git rev-parse HEAD)" = "$("$vm" ssh 'cat ~/source-sha')" &&
+  "$vm" ssh 'cd ~/paperclip/server && export PATH="$HOME/bin:$PATH" && node ../node_modules/vitest/vitest.mjs run --maxWorkers=1 src/services/native-runtime/runner-bridge-tools.test.ts'
+```
+
+Запиши SHA, результаты и пропуски отдельно для хоста и гостя. Если ты
+запустил ВМ и на ней нет других задач, выполни `"$vm" stop` и проверь
+`"$vm" status`. Оставь ранее работавшую ВМ включённой.
+
 ### Решение владельца перед слиянием
 
 Перед слиянием каждого PR, в том числе в `develop` и `master`, сначала покажите

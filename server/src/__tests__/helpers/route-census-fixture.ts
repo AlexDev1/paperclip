@@ -1,6 +1,7 @@
 import express from "express";
 import { agents, authUsers, issueComments, issueWorkProducts, issues, projects, type Db } from "@paperclipai/db";
 import { actorMiddleware } from "../../middleware/auth.js";
+import { authorizationReadScope } from "../../services/authorization-read-scope.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { activityRoutes } from "../../routes/activity.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -23,6 +24,7 @@ export function boardSessionApp(db: Db, sessionUserId: () => string | null) {
       } : null;
     },
   }));
+  app.use(authorizationReadScope);
   app.use("/api", issueRoutes(db, {} as never));
   app.use("/api", agentRoutes(db));
   app.use("/api", activityRoutes(db));

@@ -4099,7 +4099,7 @@ export function recoveryService(
       input.issue.id,
       [
         input.terminalReason === "unchanged_source_state_exhausted"
-          ? `Paperclip stopped deliberate_wait_without_target after ${input.attemptCount} attempts without a valid waiting path.`
+          ? `Paperclip stopped bounded original-owner disposition repair after ${input.attemptCount} ${input.attemptCount === 1 ? "attempt" : "attempts"} without a valid waiting path.`
           : "Paperclip could not continue disposition repair with the original owner.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,

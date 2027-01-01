@@ -101,6 +101,8 @@ describe("doctor", () => {
   it("re-runs repairable checks so repaired failures do not remain blocking", async () => {
     const configPath = createTempConfig(await availablePort());
 
+    process.env.HOME = path.dirname(path.dirname(configPath));
+    process.env.PAPERCLIP_HOME = path.dirname(configPath);
     const summary = await doctor({
       config: configPath,
       repair: true,

@@ -273,9 +273,25 @@ function loadActualRoutes() {
       continue;
     }
 
+    // Expand the two report mounts and their HTML operations before scanning.
+    const reportPaths = file === "issues.ts"
+      ? [...source.matchAll(/"(\/(?:issues|conversations)\/:id\/reports)"/g)].map(match => match[1])
+      : [];
+    if (reportPaths.length && source.includes("router.post(path, parseReportBody,")) {
+      for (const path of reportPaths) routes.add(`POST ${normalizeExpressPath(prefix + path)}`);
+    }
     for (const match of source.matchAll(ROUTE_LITERAL_PATTERN)) {
       const method = match[1].toUpperCase();
       const routePath = match[2];
+      if (reportPaths.length && routePath.startsWith("${path}/:reportId")) {
+        for (const path of reportPaths) {
+          const expanded = routePath.replace("${path}", path);
+          for (const action of expanded.includes("${operation}") ? ["preview", "download"] : [""]) {
+            routes.add(`${method} ${normalizeExpressPath(prefix + expanded.replace("${operation}", action))}`);
+          }
+        }
+        continue;
+      }
       const operation = `${method} ${normalizeExpressPath(resolveMountedPath(file, prefix, routePath))}`;
       if (explicitOpenApiOperationCoverageExclusions.has(operation)) {
         excludedRoutes.add(operation);

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
+import { issueService } from "../issues.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
 import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
@@ -249,6 +250,46 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const service = contextCompactionService(db, { wakeup: f.queue.enqueueWakeup });
     return { ...f, agent, service };
   }
+
+  it("admits only one simultaneous diagnostic wake for an idle task", async () => {
+    const f = await waitingConversationFixture();
+    f.deps.issuesSvc.listDependencyReadiness.mockImplementation(issueService(db).listDependencyReadiness);
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null, status: "todo" })
+      .where(eq(issues.id, f.issue.id));
+    f.deps.getSchedulingSuppression.mockReset().mockResolvedValue({ suppressed: true, reason: "task_drain" });
+    const wake = () => f.queue.enqueueWakeup(f.agent.id, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_diagnostic_wake",
+      requestedByActorType: "user", requestedByActorId: f.user.id, manualUserWake: true,
+      allowRunCoalescing: false, payload: { issueId: f.issue.id },
+      contextSnapshot: { issueId: f.issue.id }, diagnosticIssueWake: true,
+    } as Parameters<typeof f.queue.enqueueWakeup>[1]);
+    const results = await Promise.allSettled([wake(), wake()]);
+    expect(results.filter(result => result.status === "fulfilled" && result.value !== null)).toHaveLength(1);
+    expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(1);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id))).toHaveLength(1);
+  });
+
+  it.each(["manual-first", "automatic-first"] as const)("does not create a second task run when diagnostic and automatic wakes race (%s)", async order => {
+    const f = await waitingConversationFixture();
+    f.deps.issuesSvc.listDependencyReadiness.mockImplementation(issueService(db).listDependencyReadiness);
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null, status: "todo" })
+      .where(eq(issues.id, f.issue.id));
+    f.deps.getSchedulingSuppression.mockReset().mockResolvedValue({ suppressed: true, reason: "task_drain" });
+    const manual = () => f.queue.enqueueWakeup(f.agent.id, {
+        source: "on_demand", triggerDetail: "manual", reason: "issue_diagnostic_wake", requestedByActorType: "user",
+        requestedByActorId: f.user.id, manualUserWake: true, allowRunCoalescing: false,
+        payload: { issueId: f.issue.id }, contextSnapshot: { issueId: f.issue.id }, diagnosticIssueWake: true,
+      });
+    const automatic = () => f.queue.enqueueWakeup(f.agent.id, {
+        source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "system",
+        payload: { issueId: f.issue.id }, contextSnapshot: { issueId: f.issue.id },
+      });
+    await Promise.allSettled((order === "manual-first" ? [manual, automatic] : [automatic, manual]).map(wake => wake()));
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(1);
+    const pending = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id));
+    expect(pending.filter(wake => ["queued", "claimed", "deferred_issue_execution"].includes(wake.status))).toHaveLength(1);
+  });
 
   it.each([
     ["fresh", "authorization contention"], ["busy", "authorization contention"],

@@ -45,6 +45,7 @@ const mockInteractionService = vi.hoisted(() => ({
   expirePendingInteractionsForTerminalIssue: vi.fn(),
   answerQuestions: vi.fn(),
   submitItemVerdicts: vi.fn(),
+  isBrokenQuestionForIssue: vi.fn(),
   cancelQuestions: vi.fn(),
   skipInteraction: vi.fn(),
   dismissInteraction: vi.fn(),
@@ -560,6 +561,7 @@ describe("issue thread interaction routes", () => {
       },
       newlyResolvedItemIds: ["docs"],
     });
+    mockInteractionService.isBrokenQuestionForIssue.mockResolvedValue(false);
     mockInteractionService.cancelQuestions.mockImplementation((...args) => resolveMockInteraction(args, {
       id: "interaction-2",
       companyId: "company-1",
@@ -878,7 +880,9 @@ describe("issue thread interaction routes", () => {
       .get("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
       .expect(200, []);
 
-    expect(mockInteractionService.listForIssue).toHaveBeenCalledExactlyOnceWith(ISSUE_ID, expect.objectContaining({ id: ISSUE_ID, status }));
+    expect(mockInteractionService.listForIssue).toHaveBeenCalledExactlyOnceWith(
+      ISSUE_ID, expect.objectContaining({ id: ISSUE_ID, status }), { cardRecovery: true },
+    );
     expect(mockInteractionService.expireRequestConfirmationsSupersededByHistoricalComments).not.toHaveBeenCalled();
     expect(mockInteractionService.expirePendingInteractionsForTerminalIssue).not.toHaveBeenCalled();
     expect(mockLogActivity).not.toHaveBeenCalled();

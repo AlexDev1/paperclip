@@ -1511,6 +1511,14 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 const BOARD_ONLY_OPERATIONS = new Set([
+  "POST /api/issues/{id}/diagnostics/wake",
+  "GET /api/agents/{id}/communication-policy",
+  "GET /api/companies/{companyId}/communication-policy/history",
+  "PUT /api/companies/{companyId}/communication-policy",
+  "POST /api/companies/{companyId}/communication-policy/evaluate",
+  "PUT /api/issues/{id}/communication/preferences",
+  "POST /api/issues/{id}/reports/{reportId}/retry",
+  "POST /api/conversations/{id}/reports/{reportId}/retry",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
   "POST /api/companies/{companyId}/workload-identity/rotation",
@@ -12088,6 +12096,55 @@ registerCurrentRoute({
     401: r.unauthorized,
     404: r.notFound,
   },
+});
+
+for (const [method, path, summary] of [
+  ["get", "/api/agents/{id}/communication-policy", "Get the effective communication policy for an agent"],
+  ["get", "/api/companies/{companyId}/communication-policy", "Read the company communication policy"],
+  ["get", "/api/companies/{companyId}/communication-policy/history", "List communication policy revisions"],
+  ["put", "/api/companies/{companyId}/communication-policy", "Update the communication policy"],
+  ["post", "/api/companies/{companyId}/communication-policy/evaluate", "Evaluate a communication policy"],
+  ["put", "/api/issues/{id}/communication/preferences", "Update issue communication preferences"],
+] as const) {
+  registerCurrentRoute({ method, path, tags: ["communication"], summary });
+}
+
+for (const subject of ["issues", "conversations"]) {
+  const base = `/api/${subject}/{id}`;
+  const tags = ["communication"];
+  registerCurrentRoute({ method: "get", path: `${base}/communication`, tags, summary: "Read communication settings and status" });
+  registerCurrentRoute({ method: "get", path: `${base}/reports/{reportId}`, tags, summary: "Read report status" });
+  for (const action of ["preview", "download"]) {
+    registerCurrentRoute({
+      method: "get", path: `${base}/reports/{reportId}/${action}`, tags,
+      summary: action === "preview" ? "Preview the HTML report" : "Download the HTML report",
+      responses: { 200: { description: "HTML report", content: { "text/html": { schema: { type: "string" } } } },
+        401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+    });
+  }
+  for (const retry of [false, true]) {
+    registerCurrentRoute({
+      method: "post", path: retry ? `${base}/reports/{reportId}/retry` : `${base}/reports`, tags,
+      summary: retry ? "Retry report generation" : "Submit a report with an Idempotency-Key header",
+      responses: { 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+    });
+  }
+}
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/issues/{id}/diagnostics/blocker-paths",
+  tags: ["issues"],
+  summary: "Get visible blocker paths and their completeness for an issue",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/diagnostics/wake",
+  tags: ["issues"],
+  summary: "Request a wake for the assigned agent on an eligible issue",
+  description: "Board only. Acceptance confirms queue admission. The run may start later.",
+  responses: { 202: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registerCurrentRoute({
