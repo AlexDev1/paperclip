@@ -1,6 +1,6 @@
 import { connectPostgres } from "./postgres-connection.js";
-import { createReadStream, createWriteStream, existsSync, linkSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import nodeFs, { constants as fsConstants, closeSync, createReadStream, existsSync, linkSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
@@ -356,7 +356,7 @@ async function runPgDumpBackup(opts: {
   }
 
   await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
+    pipeline(child.stdout, createGzip(), nodeFs.createWriteStream(opts.backupFile)),
     waitForChildExit(child, pgDumpBin),
   ]);
 }
@@ -666,8 +666,17 @@ export function createBufferedGzipTextWriter(output: Writable, maxBufferedBytes 
   };
 }
 
-function createBufferedGzipTextFileWriter(filePath: string, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES): GzipTextWriter {
-  return createBufferedGzipTextWriter(createWriteStream(filePath), maxBufferedBytes);
+function createBufferedGzipTextFileWriter(
+  filePath: string,
+  maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES,
+  options?: { flags?: string; mode?: number; onOpened?: () => void },
+): GzipTextWriter {
+  const output = nodeFs.createWriteStream(filePath, {
+    flags: options?.flags ?? "wx",
+    mode: options?.mode ?? 0o600,
+  });
+  output.once("open", () => options?.onOpened?.());
+  return createBufferedGzipTextWriter(output, maxBufferedBytes);
 }
 
 type BackupPublishOperations = {
@@ -676,20 +685,111 @@ type BackupPublishOperations = {
   unlink: typeof unlinkSync;
 };
 
+async function syncParentDirectory(directoryPath: string, open: typeof openFile): Promise<void> {
+  let dirHandle: Awaited<ReturnType<typeof openFile>> | undefined;
+  try {
+    dirHandle = await open(directoryPath, "r");
+    await dirHandle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    // Some filesystems (notably Windows or virtual mounts) reject directory fsync.
+    if (code === "EINVAL" || code === "EBADF" || code === "EPERM" || code === "EISDIR") {
+      return;
+    }
+    throw error;
+  } finally {
+    await dirHandle?.close().catch(() => {});
+  }
+}
+
+async function verifyGzipArchiveHasNonEmptySql(archivePath: string): Promise<void> {
+  const raw = createReadStream(archivePath);
+  const gunzip = createGunzip();
+  let sawNonWhitespace = false;
+  try {
+    for await (const chunk of raw.pipe(gunzip)) {
+      if (!sawNonWhitespace) {
+        const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        if (/\S/.test(text)) sawNonWhitespace = true;
+      }
+    }
+  } finally {
+    gunzip.destroy();
+    raw.destroy();
+  }
+  if (!sawNonWhitespace) {
+    throw new Error(`Backup archive ${basename(archivePath)} is empty or contains no SQL`);
+  }
+}
+
+function createExclusiveTemporaryPath(backupDir: string, backupFile: string): string {
+  return resolve(backupDir, `.${basename(backupFile)}.${randomUUID()}.partial.gz`);
+}
+
+function cleanupOwnedTemporaryFile(
+  ownedTempPath: string | null,
+  primaryError: unknown,
+  unlink: typeof unlinkSync = unlinkSync,
+): unknown {
+  if (!ownedTempPath) return primaryError;
+  if (!existsSync(ownedTempPath)) return primaryError;
+  try {
+    unlink(ownedTempPath);
+    return primaryError;
+  } catch (cleanupError) {
+    const primaryMsg = primaryError instanceof Error ? primaryError.message : String(primaryError);
+    const cleanupMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+    return Object.assign(
+      new Error(`${primaryMsg}; cleanup failed for ${basename(ownedTempPath)}: ${cleanupMsg}`, { cause: primaryError }),
+      {
+        code: (primaryError as NodeJS.ErrnoException | null | undefined)?.code,
+        cleanupError,
+      },
+    );
+  }
+}
+
 export async function publishBackupFile(
   temporaryFile: string,
   backupFile: string,
   operations: BackupPublishOperations = { openFile, link: linkSync, unlink: unlinkSync },
+  options?: { skipSourceSync?: boolean },
 ): Promise<void> {
-  const file = await operations.openFile(temporaryFile, "r+");
+  if (!options?.skipSourceSync) {
+    const file = await operations.openFile(temporaryFile, "r+");
+    try {
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+  }
+  // A hard link gives no-clobber publication: an existing checkpoint is never replaced.
+  operations.link(temporaryFile, backupFile);
+  operations.unlink(temporaryFile);
+  // Ensure the final directory entry is durable before any caller prunes history.
+  await syncParentDirectory(dirname(backupFile), operations.openFile);
+}
+
+async function finalizeAndPublishBackup(
+  temporaryFile: string,
+  backupFile: string,
+  verifyBeforePrune: RunDatabaseBackupOptions["verifyBeforePrune"],
+  operations?: BackupPublishOperations,
+): Promise<{ sizeBytes: number }> {
+  const open = operations?.openFile ?? openFile;
+  const file = await open(temporaryFile, "r+");
   try {
     await file.sync();
   } finally {
     await file.close();
   }
-  // A hard link gives no-clobber publication: an existing checkpoint is never replaced.
-  operations.link(temporaryFile, backupFile);
-  operations.unlink(temporaryFile);
+  // Always stream-verify gzip integrity and non-empty SQL before publication,
+  // even when no custom verifyBeforePrune callback is provided.
+  await verifyGzipArchiveHasNonEmptySql(temporaryFile);
+  const sizeBytes = statSync(temporaryFile).size;
+  await verifyBeforePrune?.(temporaryFile);
+  await publishBackupFile(temporaryFile, backupFile, operations, { skipSourceSync: true });
+  return { sizeBytes };
 }
 
 export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
@@ -713,7 +813,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // second checkpoint must never overwrite the first verified recovery point.
   const checkpointSuffix = opts.verifyBeforePrune ? `-${randomUUID()}` : "";
   const backupFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql.gz`);
-  const temporaryFile = resolve(opts.backupDir, `.${basename(backupFile)}.${randomUUID()}.tmp`);
+  let temporaryFile = createExclusiveTemporaryPath(opts.backupDir, backupFile);
+  let ownedTempFile: string | null = null;
   let writer: GzipTextWriter | null = null;
 
   try {
@@ -722,6 +823,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       let dumped = false;
       try {
         await closeSql();
+        // Reserve the exclusive temp path before spawning pg_dump so we never
+        // overwrite a pre-existing file and only ever clean up our own inode.
+        const reservedFd = openSync(temporaryFile, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+        closeSync(reservedFd);
+        ownedTempFile = temporaryFile;
         await runPgDumpBackup({
           connectionString: opts.connectionString,
           backupFile: temporaryFile,
@@ -729,13 +835,20 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         });
         dumped = true;
       } catch (error) {
-        if (existsSync(temporaryFile)) {
-          try { unlinkSync(temporaryFile); } catch { /* ignore */ }
-        }
-        if (backupEngine === "pg_dump") {
+        if (ownedTempFile && existsSync(ownedTempFile)) {
+          const cleanupResult = cleanupOwnedTemporaryFile(ownedTempFile, error);
+          ownedTempFile = null;
+          if (backupEngine === "pg_dump") {
+            throw cleanupResult;
+          }
+          error = cleanupResult;
+        } else if (backupEngine === "pg_dump") {
           throw error;
         }
         effectiveBackupEngine = "javascript";
+        // Fresh exclusive temp path for the fallback JS writer so a failed
+        // cleanup of the native temp inode cannot block the fallback with EEXIST.
+        temporaryFile = createExclusiveTemporaryPath(opts.backupDir, backupFile);
         sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         sqlClosed = false;
       }
@@ -743,9 +856,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         // Only an engine failure can select the JavaScript fallback. Once
         // pg_dump succeeds, archive verification or persistence failures
         // must retain their original error and must not reuse a closed writer.
-        const sizeBytes = statSync(temporaryFile).size;
-        await opts.verifyBeforePrune?.(temporaryFile);
-        await publishBackupFile(temporaryFile, backupFile);
+        const { sizeBytes } = await finalizeAndPublishBackup(temporaryFile, backupFile, opts.verifyBeforePrune);
+        ownedTempFile = null;
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
         return { backupFile, sizeBytes, prunedCount };
       }
@@ -753,7 +865,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await sql`SELECT 1`;
 
-    writer = createBufferedGzipTextFileWriter(temporaryFile);
+    writer = createBufferedGzipTextFileWriter(temporaryFile, DEFAULT_BACKUP_WRITE_BUFFER_BYTES, {
+      flags: "wx",
+      mode: 0o600,
+      onOpened: () => { ownedTempFile = temporaryFile; },
+    });
     const emit = (line: string) => writer!.emit(line);
     const emitStatement = async (statement: string) => {
       await emit(statement);
@@ -1229,9 +1345,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await writer.close();
 
-    const sizeBytes = statSync(temporaryFile).size;
-    await opts.verifyBeforePrune?.(temporaryFile);
-    await publishBackupFile(temporaryFile, backupFile);
+    const { sizeBytes } = await finalizeAndPublishBackup(temporaryFile, backupFile, opts.verifyBeforePrune);
+    ownedTempFile = null;
     const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
 
     return {
@@ -1241,10 +1356,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     };
   } catch (error) {
     await writer?.abort();
-    if (existsSync(temporaryFile)) {
-      try { unlinkSync(temporaryFile); } catch { /* ignore */ }
-    }
-    throw error;
+    throw cleanupOwnedTemporaryFile(ownedTempFile, error);
   } finally {
     await closeSql();
   }

@@ -89,7 +89,7 @@ describe("database backup writers", () => {
     };
 
     await expect(publishBackupFile(temporaryFile, backupFile, {
-      openFile: open as typeof fs.promises.open,
+      openFile: open as unknown as typeof fs.promises.open,
       link: fs.linkSync,
       unlink: fs.unlinkSync,
     })).rejects.toBe(syncFailure);
@@ -99,7 +99,7 @@ describe("database backup writers", () => {
 
   it.each(["link", "unlink"] as const)("handles a synthetic %s failure without deleting the prior checkpoint", async stage => {
     const tempDir = createTempDir(`paperclip-publish-${stage}-`);
-    const temporaryFile = path.join(tempDir, ".archive.tmp");
+    const temporaryFile = path.join(tempDir, ".archive.partial.gz");
     const backupFile = path.join(tempDir, "archive.sql.gz");
     const previousFile = path.join(tempDir, "archive-previous.sql.gz");
     fs.writeFileSync(temporaryFile, "new archive");
@@ -112,8 +112,33 @@ describe("database backup writers", () => {
       unlink: stage === "unlink" ? () => { throw failure; } : fs.unlinkSync,
     })).rejects.toBe(failure);
     expect(fs.readFileSync(previousFile, "utf8")).toBe("previous checkpoint");
-    expect(fs.existsSync(temporaryFile)).toBe(stage === "link");
+    // On unlink failure the temporary name remains alongside the newly linked final archive.
+    expect(fs.existsSync(temporaryFile)).toBe(true);
     expect(fs.existsSync(backupFile)).toBe(stage === "unlink");
+  });
+
+  it("rejects directory fsync failure after link while keeping the final archive intact", async () => {
+    const tempDir = createTempDir("paperclip-publish-dirsync-");
+    const temporaryFile = path.join(tempDir, ".archive.partial.gz");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    fs.writeFileSync(temporaryFile, "verified archive");
+    const dirSyncFailure = Object.assign(new Error("synthetic directory fsync failure"), { code: "EIO" });
+    const open = async (...args: Parameters<typeof fs.promises.open>) => {
+      const target = String(args[0]);
+      const handle = await fs.promises.open(...args);
+      if (target === tempDir) {
+        return { sync: async () => { throw dirSyncFailure; }, close: () => handle.close() };
+      }
+      return handle;
+    };
+
+    await expect(publishBackupFile(temporaryFile, backupFile, {
+      openFile: open as unknown as typeof fs.promises.open,
+      link: fs.linkSync,
+      unlink: fs.unlinkSync,
+    })).rejects.toBe(dirSyncFailure);
+    expect(fs.readFileSync(backupFile, "utf8")).toBe("verified archive");
+    expect(fs.existsSync(temporaryFile)).toBe(false);
   });
 
   it("preserves line boundaries across buffered flushes", async () => {
@@ -469,8 +494,17 @@ describe("runDatabaseBackup", () => {
       const pad = (value: number) => String(value).padStart(2, "0");
       const timestamp = `${backupTime.getFullYear()}${pad(backupTime.getMonth() + 1)}${pad(backupTime.getDate())}`
         + `-${pad(backupTime.getHours())}${pad(backupTime.getMinutes())}${pad(backupTime.getSeconds())}`;
-      const blockedOutputPath = path.join(backupDir, `stream-output-error-${timestamp}.sql.gz`);
-      fs.mkdirSync(blockedOutputPath);
+      const expectedTempPrefix = `.stream-output-error-${timestamp}.sql.gz.`;
+      const realCreateWriteStream = fs.createWriteStream;
+      const createWriteStreamSpy = vi.spyOn(fs, "createWriteStream").mockImplementation((...args) => {
+        const targetPath = String(args[0]);
+        if (path.basename(targetPath).startsWith(expectedTempPrefix) && targetPath.endsWith(".partial.gz")) {
+          // Simulate a directory replacing the temp target right as the stream opens (EISDIR).
+          return realCreateWriteStream(backupDir, { flags: "r+" });
+        }
+        return realCreateWriteStream(...args);
+      });
+      cleanups.push(() => createWriteStreamSpy.mockRestore());
 
       const connectPostgres = postgresConnection.connectPostgres;
       const connectSpy = vi.spyOn(postgresConnection, "connectPostgres").mockImplementation((...args) => {
@@ -518,6 +552,7 @@ describe("runDatabaseBackup", () => {
       const failure = await backupPromise.then(() => null, error => error);
       expect(failure).toMatchObject({ code: "EISDIR" });
       expect(backupClientEndCompleted).toBe(true);
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz") && !name.startsWith("."))).toEqual([]);
     } finally {
       releaseBackupClientEnd?.();
       await backupPromise?.catch(() => {});
@@ -555,6 +590,33 @@ describe("runDatabaseBackup", () => {
       expect(verified).toBe(1);
       expect(fs.readFileSync(history)).toEqual(historyBytes);
       expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz"))).toEqual(["paperclip-history.sql.gz"]);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects corrupt gzip and empty SQL archives without verifyBeforePrune or pruning", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("corrupt-pg-dump-");
+    const history = path.join(backupDir, "paperclip-history.sql.gz");
+    const historyBytes = gzipSync("SELECT 'history';");
+    fs.writeFileSync(history, historyBytes);
+    fs.utimesSync(history, new Date(0), new Date(0));
+    const executable = path.join(backupDir, "pg-dump-empty");
+    fs.writeFileSync(executable, "#!/bin/sh\nprintf '   \\n'\n", { mode: 0o700 });
+    const previous = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = executable;
+    try {
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        backupEngine: "pg_dump",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      })).rejects.toThrow(/empty or contains no SQL/i);
+      expect(fs.readFileSync(history)).toEqual(historyBytes);
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz") && !name.startsWith("."))).toEqual(["paperclip-history.sql.gz"]);
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".partial.gz"))).toEqual([]);
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
       else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
