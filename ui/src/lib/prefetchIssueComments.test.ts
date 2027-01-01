@@ -742,6 +742,137 @@ describe("prefetchIssueComments", () => {
     expect(commit).toHaveBeenCalledWith(expect.objectContaining({ pages: [firstPage, extraPage] }));
   });
 
+  it.each([401, 403, 404] as const)("clears memory and persisted history once on manual backfill %s without touching neighbor", async (status) => {
+    const issue = createIssue({ id: "manual-deny-id", identifier: "PAP-91", companyId: "company-1" });
+    const neighbor = createIssue({ id: "neighbor-id", identifier: "PAP-92", companyId: "company-1" });
+    const storage = new TestStorage();
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "alice" } });
+    queryClient.setQueryData(queryKeys.companies.list("alice"), { companies: [{ id: "company-1", name: "Synthetic" }] });
+    const persistence = startPersistedQueryCache(queryClient, { storage, buildId: "manual-denial-test", eventTarget: null, debounceMs: 100_000 });
+    await queryClient.fetchQuery({ queryKey: [...queryKeys.issues.detail(issue.id), "core"], queryFn: async () => issue });
+    await queryClient.fetchQuery({ queryKey: [...queryKeys.issues.detail(issue.identifier!), "core"], queryFn: async () => issue });
+    await queryClient.fetchQuery({ queryKey: [...queryKeys.issues.detail(neighbor.id), "core"], queryFn: async () => neighbor });
+
+    const firstPage = Array.from({ length: 50 }, (_, index) => createComment({ id: `page-${index}`, issueId: issue.id }));
+    const data = { pages: [firstPage], pageParams: [null] };
+    const recentPayload = { comments: [createComment({ id: "recent-target", issueId: issue.id })], oldestCommentId: "recent-target", latestCommentId: "recent-target", hasMore: false };
+    const neighborRecent = { comments: [createComment({ id: "recent-neighbor", issueId: neighbor.id })], oldestCommentId: "recent-neighbor", latestCommentId: "recent-neighbor", hasMore: false };
+    queryClient.setQueryData(queryKeys.issues.comments(issue.id), data);
+    queryClient.setQueryData(queryKeys.issues.comments(issue.identifier!), data);
+    queryClient.setQueryData([...queryKeys.issues.comments(issue.id), "recent"], recentPayload);
+    queryClient.setQueryData([...queryKeys.issues.comments(issue.identifier!), "recent"], recentPayload);
+    queryClient.setQueryData([...queryKeys.issues.comments(neighbor.id), "recent"], neighborRecent);
+    persistence.flush();
+
+    const refusal = Object.assign(new Error(`Denied ${status}`), { status });
+    const commit = vi.fn();
+    await expect(backfillIssueCommentPages({
+      queryClient,
+      issueRef: issue.id,
+      getActiveIssueRef: () => issue.id,
+      signal: new AbortController().signal,
+      refetchResult: { isSuccess: true, isError: false, data },
+      pageSize: 50,
+      maxPages: 10,
+      fetchPage: async () => { throw refusal; },
+      commit,
+    })).rejects.toBe(refusal);
+
+    expect(commit).not.toHaveBeenCalled();
+    for (const ref of [issue.id, issue.identifier!]) {
+      expect(queryClient.getQueryData(queryKeys.issues.comments(ref))).toBeUndefined();
+      expect(queryClient.getQueryData([...queryKeys.issues.comments(ref), "recent"])).toBeUndefined();
+      expect(queryClient.getQueryState(queryKeys.issues.comments(ref))?.status).toBe("error");
+    }
+    expect(queryClient.getQueryData([...queryKeys.issues.comments(neighbor.id), "recent"])).toEqual(neighborRecent);
+    const saved = Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "").map(k => storage.getItem(k) ?? "").join(" ");
+    expect(saved).not.toContain("recent-target");
+    expect(saved).toContain("recent-neighbor");
+
+    // Rehydrating a fresh client before any network request must not resurrect target history.
+    const restoredClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const restored = startPersistedQueryCache(restoredClient, { storage, buildId: "manual-denial-test", eventTarget: null });
+    for (const ref of [issue.id, issue.identifier!]) {
+      expect(restoredClient.getQueryData([...queryKeys.issues.comments(ref), "recent"])).toBeUndefined();
+      expect(restoredClient.getQueryData(queryKeys.issues.comments(ref))).toBeUndefined();
+    }
+    expect(restoredClient.getQueryData([...queryKeys.issues.comments(neighbor.id), "recent"])).toMatchObject({
+      comments: [{ id: "recent-neighbor" }],
+    });
+    restored.dispose();
+    persistence.dispose();
+  });
+
+  it("preserves cached history when manual backfill encounters a transient 503", async () => {
+    const issue = createIssue({ id: "manual-503-id", identifier: "PAP-93", companyId: "company-1" });
+    const storage = new TestStorage();
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "alice" } });
+    queryClient.setQueryData(queryKeys.companies.list("alice"), { companies: [{ id: "company-1", name: "Synthetic" }] });
+    const persistence = startPersistedQueryCache(queryClient, { storage, buildId: "manual-503-test", eventTarget: null, debounceMs: 100_000 });
+    await queryClient.fetchQuery({ queryKey: [...queryKeys.issues.detail(issue.id), "core"], queryFn: async () => issue });
+
+    const firstPage = Array.from({ length: 50 }, (_, index) => createComment({ id: `page-${index}`, issueId: issue.id }));
+    const data = { pages: [firstPage], pageParams: [null] };
+    const recentPayload = { comments: [createComment({ id: "keep-503", issueId: issue.id })], oldestCommentId: "keep-503", latestCommentId: "keep-503", hasMore: false };
+    queryClient.setQueryData(queryKeys.issues.comments(issue.id), data);
+    queryClient.setQueryData([...queryKeys.issues.comments(issue.id), "recent"], recentPayload);
+    persistence.flush();
+
+    const transient = Object.assign(new Error("Service Unavailable"), { status: 503 });
+    await expect(backfillIssueCommentPages({
+      queryClient,
+      issueRef: issue.id,
+      getActiveIssueRef: () => issue.id,
+      signal: new AbortController().signal,
+      refetchResult: { isSuccess: true, isError: false, data },
+      pageSize: 50,
+      maxPages: 10,
+      fetchPage: async () => { throw transient; },
+      commit: vi.fn(),
+    })).rejects.toBe(transient);
+
+    expect(queryClient.getQueryData([...queryKeys.issues.comments(issue.id), "recent"])).toEqual(recentPayload);
+    expect(Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "").map(k => storage.getItem(k) ?? "").join(" ")).toContain("keep-503");
+    persistence.dispose();
+  });
+
+  it("does not clear cached history when a manual backfill 403 arrives after switching task or aborting", async () => {
+    const issue = createIssue({ id: "manual-stale-id", identifier: "PAP-94", companyId: "company-1" });
+    const storage = new TestStorage();
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "alice" } });
+    queryClient.setQueryData(queryKeys.companies.list("alice"), { companies: [{ id: "company-1", name: "Synthetic" }] });
+    const persistence = startPersistedQueryCache(queryClient, { storage, buildId: "manual-stale-test", eventTarget: null, debounceMs: 100_000 });
+    await queryClient.fetchQuery({ queryKey: [...queryKeys.issues.detail(issue.id), "core"], queryFn: async () => issue });
+
+    const firstPage = Array.from({ length: 50 }, (_, index) => createComment({ id: `page-${index}`, issueId: issue.id }));
+    const data = { pages: [firstPage], pageParams: [null] };
+    const recentPayload = { comments: [createComment({ id: "keep-stale", issueId: issue.id })], oldestCommentId: "keep-stale", latestCommentId: "keep-stale", hasMore: false };
+    queryClient.setQueryData(queryKeys.issues.comments(issue.id), data);
+    queryClient.setQueryData([...queryKeys.issues.comments(issue.id), "recent"], recentPayload);
+    persistence.flush();
+
+    let activeRef = issue.id;
+    const refusal = Object.assign(new Error("Forbidden"), { status: 403 });
+    await expect(backfillIssueCommentPages({
+      queryClient,
+      issueRef: issue.id,
+      getActiveIssueRef: () => activeRef,
+      signal: new AbortController().signal,
+      refetchResult: { isSuccess: true, isError: false, data },
+      pageSize: 50,
+      maxPages: 10,
+      fetchPage: async () => {
+        activeRef = "other-task";
+        throw refusal;
+      },
+      commit: vi.fn(),
+    })).rejects.toBe(refusal);
+
+    expect(queryClient.getQueryData([...queryKeys.issues.comments(issue.id), "recent"])).toEqual(recentPayload);
+    expect(Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "").map(k => storage.getItem(k) ?? "").join(" ")).toContain("keep-stale");
+    persistence.dispose();
+  });
+
   it.each(["index", "rows"] as const)("fetches the compact task when navigating from a %s projection", async (listProjection) => {
     const issue = createIssue();
     vi.mocked(issuesApi.getCore).mockResolvedValue(issue);

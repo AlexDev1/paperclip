@@ -10,7 +10,7 @@ import {
   recentIssueRunWindowQueryKey,
 } from "./issue-chat-history-queries";
 import { readFromIssueChatBootstrap, startIssueChatBootstrap } from "./issue-chat-bootstrap";
-import { isConfirmedQueryRead, isRestoredSavedRead } from "./persisted-query-cache";
+import { isConfirmedQueryRead, isRestoredSavedRead, recordManualIssueHistoryDenial } from "./persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import { getNextIssueCommentPageParam, ISSUE_COMMENT_PAGE_SIZE, loadRemainingIssueCommentPages } from "@/lib/optimistic-issue-comments";
 
@@ -99,6 +99,9 @@ export async function backfillIssueCommentPages<T extends { id: string }>(params
     });
   } catch (error) {
     if (params.signal.aborted) return false;
+    if (isCurrent() && isIssueReadAccessError(error)) {
+      recordManualIssueHistoryDenial(params.queryClient, params.issueRef, error);
+    }
     throw error;
   }
 

@@ -157,6 +157,15 @@ export function hasRecordedHistoryRefusal(client: QueryClient, issueRef: string)
   return false;
 }
 
+/**
+ * Records a final 401/403/404 refusal discovered outside React Query's error
+ * action (for example manual comment-page backfill), reusing the active
+ * controller's exact in-memory and persisted history cleanup path.
+ */
+export function recordManualIssueHistoryDenial(client: QueryClient, issueRef: string, error: unknown): void {
+  controllers.get(client)?.recordManualHistoryDenial?.(issueRef, error);
+}
+
 /** A successful snapshot is confirmed only after this client has read it, not while it is being restored. */
 export function isConfirmedQueryRead(client: QueryClient, queryKey: QueryKey): boolean {
   const query = client.getQueryCache().find({ queryKey, exact: true });
@@ -1165,7 +1174,79 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     const at = now();
     visits.set(issueId.toLowerCase(), at);
   };
-  const controller = { clear, open, history, historyAliases, historyLinks, dispose };
+  const recordManualHistoryDenial = (issueRef: string, error: unknown) => {
+    if (disposed || isTransientError(error)) return;
+    const refusal = classifyError(error);
+    if (!["auth", "forbidden", "not_found"].includes(refusal)) return;
+    const requestedRef = issueRef.toLowerCase();
+    const userId = owner ?? userIdOf(client.getQueryData(queryKeys.auth.session));
+    const saved = userId ? readSaved(userId) : [];
+    const savedCompanyIds = userId ? approvedCompanies(userId, saved) : [];
+    const allDetails = [
+      ...client.getQueryCache().getAll().filter(query => query.queryKey[0] === "issues" && query.queryKey[1] === "detail"),
+      ...saved.flatMap(entry => savedQueries(entry, savedCompanyIds)).filter(query => query.queryKey[0] === "issues" && query.queryKey[1] === "detail"),
+    ];
+    const matchesRef = allDetails.filter(query => issueRefs(query).some(id => id.toLowerCase() === requestedRef));
+    const owners = new Set(matchesRef.flatMap(query => {
+      const company = object(query.state.data)?.companyId;
+      const id = object(query.state.data)?.id;
+      return typeof company === "string" && company && typeof id === "string" && id
+        ? [`${company.toLowerCase()}\0${id.toLowerCase()}`] : [];
+    }));
+    if (owners.size === 0) {
+      for (const company of historyAliases.get(requestedRef) ?? []) owners.add(`${company.toLowerCase()}\0${requestedRef}`);
+    } else {
+      for (const company of historyAliases.get(requestedRef) ?? []) {
+        const lower = company.toLowerCase();
+        if (![...owners].some(o => o.startsWith(`${lower}\0`))) {
+          owners.add(`${lower}\0${requestedRef}`);
+        }
+      }
+    }
+    const companies = new Set([...owners].map(o => o.split("\0", 1)[0]!));
+    const ambiguous = owners.size !== 1;
+    const companyId = owners.size === 1 && companies.size === 1 ? [...companies][0]! : null;
+    const ids = new Set<string>([requestedRef]);
+    if (companyId && !ambiguous) {
+      for (const query of matchesRef) {
+        if (String(object(query.state.data)?.companyId ?? "").toLowerCase() !== companyId) continue;
+        for (const id of issueRefs(query)) ids.add(id.toLowerCase());
+      }
+      for (const id of [...ids]) {
+        for (const alias of historyLinks.get(historyKey(companyId, id)) ?? []) ids.add(alias);
+      }
+    }
+    const position = ++history.position;
+    if (ambiguous || !companyId) {
+      history.unknownDenied.add(requestedRef);
+      deniedChatRefs.add(requestedRef);
+    } else {
+      for (const id of ids) {
+        const aliases = historyLinks.get(historyKey(companyId, id)) ?? new Set<string>();
+        for (const alias of ids) aliases.add(alias);
+        historyLinks.set(historyKey(companyId, id), aliases);
+        const companiesForId = historyAliases.get(id) ?? new Set<string>();
+        companiesForId.add(companyId);
+        historyAliases.set(id, companiesForId);
+        const key = historyKey(companyId, id);
+        history.denied.set(key, position);
+        history.lastDenied.set(key, position);
+        deniedChatRefs.add(id);
+      }
+    }
+    const matches = (query: Query) => {
+      const ref = commentRefForQuery(query.queryKey) ?? taskChatFirstFrameRef(query.queryKey);
+      return ref !== null && ids.has(ref.toLowerCase());
+    };
+    void client.cancelQueries({ predicate: matches }, { revert: false, silent: true });
+    for (const query of client.getQueryCache().getAll().filter(query => matches(query) && !confirmedDetails.has(query))) {
+      blockedQueries.add(query.queryHash);
+      query.setState({ data: undefined, dataUpdatedAt: 0, error, status: "error", fetchStatus: "idle" });
+    }
+    if (userId) scrubSaved(userId, saved);
+    flush();
+  };
+  const controller = { clear, open, recordManualHistoryDenial, history, historyAliases, historyLinks, dispose };
   controllers.set(client, controller);
   return { flush, clear, dispose };
 }
