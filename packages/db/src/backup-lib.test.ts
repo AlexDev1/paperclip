@@ -2,10 +2,13 @@ import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
-import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
+import * as postgresConnection from "./postgres-connection.js";
+import { createBufferedGzipTextWriter, createBufferedTextFileWriter, publishBackupFile, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -32,10 +35,26 @@ async function createTempDatabase(): Promise<string> {
 async function createSiblingDatabase(connectionString: string, databaseName: string): Promise<string> {
   const adminUrl = new URL(connectionString);
   adminUrl.pathname = "/postgres";
-  await ensurePostgresDatabase(adminUrl.toString(), databaseName);
   const targetUrl = new URL(connectionString);
   targetUrl.pathname = `/${databaseName}`;
-  return targetUrl.toString();
+  const targetConnectionString = targetUrl.toString();
+  const creation = await ensurePostgresDatabase(adminUrl.toString(), databaseName);
+  if (creation !== "created") {
+    throw new Error(`Expected a new sibling test database, but ${databaseName} already exists`);
+  }
+  cleanups.push(async () => {
+    const admin = postgresConnection.connectPostgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+    try {
+      try {
+        await closeRegisteredClients(targetConnectionString, { scope: "database" });
+      } finally {
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      }
+    } finally {
+      await admin.end();
+    }
+  });
+  return targetConnectionString;
 }
 
 afterEach(async () => {
@@ -45,7 +64,83 @@ afterEach(async () => {
   }
 }, 60_000);
 
-describe("createBufferedTextFileWriter", () => {
+describe("database backup writers", () => {
+  it("publishes a synced temporary archive without replacing an existing checkpoint", async () => {
+    const tempDir = createTempDir("paperclip-publish-");
+    const temporaryFile = path.join(tempDir, ".archive.tmp");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    fs.writeFileSync(temporaryFile, "new archive");
+    fs.writeFileSync(backupFile, "previous checkpoint");
+
+    await expect(publishBackupFile(temporaryFile, backupFile)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(fs.readFileSync(backupFile, "utf8")).toBe("previous checkpoint");
+    expect(fs.readFileSync(temporaryFile, "utf8")).toBe("new archive");
+  });
+
+  it("retains the temporary archive when sync or publication fails", async () => {
+    const tempDir = createTempDir("paperclip-publish-failure-");
+    const temporaryFile = path.join(tempDir, ".archive.tmp");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    fs.writeFileSync(temporaryFile, "new archive");
+    const syncFailure = new Error("synthetic sync failure");
+    const open = async (...args: Parameters<typeof fs.promises.open>) => {
+      const file = await fs.promises.open(...args);
+      return { sync: async () => { throw syncFailure; }, close: () => file.close() };
+    };
+
+    await expect(publishBackupFile(temporaryFile, backupFile, {
+      openFile: open as unknown as typeof fs.promises.open,
+      link: fs.linkSync,
+      unlink: fs.unlinkSync,
+    })).rejects.toBe(syncFailure);
+    expect(fs.existsSync(temporaryFile)).toBe(true);
+    expect(fs.existsSync(backupFile)).toBe(false);
+  });
+
+  it.each(["link", "unlink"] as const)("handles a synthetic %s failure without deleting the prior checkpoint", async stage => {
+    const tempDir = createTempDir(`paperclip-publish-${stage}-`);
+    const temporaryFile = path.join(tempDir, ".archive.partial.gz");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    const previousFile = path.join(tempDir, "archive-previous.sql.gz");
+    fs.writeFileSync(temporaryFile, "new archive");
+    fs.writeFileSync(previousFile, "previous checkpoint");
+    const failure = Object.assign(new Error(`synthetic ${stage} failure`), { code: `E${stage.toUpperCase()}` });
+
+    await expect(publishBackupFile(temporaryFile, backupFile, {
+      openFile: fs.promises.open,
+      link: stage === "link" ? () => { throw failure; } : fs.linkSync,
+      unlink: stage === "unlink" ? () => { throw failure; } : fs.unlinkSync,
+    })).rejects.toBe(failure);
+    expect(fs.readFileSync(previousFile, "utf8")).toBe("previous checkpoint");
+    // On unlink failure the temporary name remains alongside the newly linked final archive.
+    expect(fs.existsSync(temporaryFile)).toBe(true);
+    expect(fs.existsSync(backupFile)).toBe(stage === "unlink");
+  });
+
+  it("rejects directory fsync failure after link while keeping the final archive intact", async () => {
+    const tempDir = createTempDir("paperclip-publish-dirsync-");
+    const temporaryFile = path.join(tempDir, ".archive.partial.gz");
+    const backupFile = path.join(tempDir, "archive.sql.gz");
+    fs.writeFileSync(temporaryFile, "verified archive");
+    const dirSyncFailure = Object.assign(new Error("synthetic directory fsync failure"), { code: "EIO" });
+    const open = async (...args: Parameters<typeof fs.promises.open>) => {
+      const target = String(args[0]);
+      const handle = await fs.promises.open(...args);
+      if (target === tempDir) {
+        return { sync: async () => { throw dirSyncFailure; }, close: () => handle.close() };
+      }
+      return handle;
+    };
+
+    await expect(publishBackupFile(temporaryFile, backupFile, {
+      openFile: open as unknown as typeof fs.promises.open,
+      link: fs.linkSync,
+      unlink: fs.unlinkSync,
+    })).rejects.toBe(dirSyncFailure);
+    expect(fs.readFileSync(backupFile, "utf8")).toBe("verified archive");
+    expect(fs.existsSync(temporaryFile)).toBe(false);
+  });
+
   it("preserves line boundaries across buffered flushes", async () => {
     const tempDir = createTempDir("paperclip-buffered-writer-");
     const outputPath = path.join(tempDir, "backup.sql");
@@ -66,6 +161,205 @@ describe("createBufferedTextFileWriter", () => {
 
     expect(fs.readFileSync(outputPath, "utf8")).toBe(lines.join("\n"));
   });
+
+  it("preserves COPY separation and both line feeds before the tail marker", async () => {
+    const compressedChunks: Buffer[] = [];
+    const output = new Writable({
+      write(chunk, _encoding, callback) {
+        compressedChunks.push(Buffer.from(chunk));
+        callback();
+      },
+    });
+    const writer = createBufferedGzipTextWriter(output, 64);
+    const ddlLines = ["CREATE TABLE synthetic_data (value text);", ""];
+    for (const line of ddlLines) await writer.emit(line);
+    await writer.emit("-- Data for: public.synthetic_data (1 rows)");
+    await writer.emit("COPY public.synthetic_data (value) FROM stdin;");
+    await writer.writeRaw(Buffer.from("\nПривет 🌍\tline\n\\.\n"));
+    await writer.emit("-- tail marker");
+    await writer.close();
+
+    const expected = `${ddlLines.join("\n")}\n-- Data for: public.synthetic_data (1 rows)`
+      + "\nCOPY public.synthetic_data (value) FROM stdin;\nПривет 🌍\tline\n\\.\n\n-- tail marker";
+    expect(gunzipSync(Buffer.concat(compressedChunks)).toString("utf8")).toBe(expected);
+  });
+
+  it.each(["emit", "drain", "writeRaw", "close"] as const)(
+    "surfaces an output error before the next %s flush",
+    async operation => {
+      const output = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
+      const writer = createBufferedGzipTextWriter(output, 1024);
+      const failure = new Error("synthetic output failure before flush");
+      await writer.emit("header");
+      output.destroy(failure);
+      await new Promise(resolve => setImmediate(resolve));
+
+      const pending = operation === "emit" ? writer.emit(`next ${"x".repeat(2048)}`)
+        : operation === "drain" ? writer.drain()
+          : operation === "writeRaw" ? writer.writeRaw("raw")
+            : writer.close();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await expect(Promise.race([
+          pending,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("writer did not report output failure")), 100);
+          }),
+        ])).rejects.toBe(failure);
+      } finally {
+        if (timer) clearTimeout(timer);
+        await writer.abort();
+      }
+    },
+  );
+
+  it("rejects a DDL write waiting on drain with the original output failure", async () => {
+    let releaseFirstWrite!: () => void;
+    let firstWriteStarted!: () => void;
+    const firstWriteStartedPromise = new Promise<void>(resolve => { firstWriteStarted = resolve; });
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        releaseFirstWrite = callback;
+        firstWriteStarted();
+      },
+    });
+    const writer = createBufferedGzipTextWriter(output, 64);
+    const failure = new Error("synthetic output failure during drain");
+    let randomState = 0x12345678;
+    const incompressibleText = Array.from({ length: 65_536 }, () => {
+      randomState ^= randomState << 13;
+      randomState ^= randomState >>> 17;
+      randomState ^= randomState << 5;
+      return (randomState >>> 0).toString(16).padStart(8, "0");
+    }).join("");
+    const emission = writer.emit(`-- ${incompressibleText}`);
+    await firstWriteStartedPromise;
+    output.destroy(failure);
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await expect(Promise.race([
+        emission,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("writer remained pending after output failure")), 100);
+        }),
+      ])).rejects.toBe(failure);
+    } finally {
+      if (timer) clearTimeout(timer);
+      releaseFirstWrite?.();
+      await writer.abort();
+    }
+  });
+
+  it("preserves ENOSPC observed on a destroyed output before its error event", async () => {
+    const failure = Object.assign(new Error("synthetic disk full"), { code: "ENOSPC" });
+    let firstWriteCompleted!: () => void;
+    const firstWriteCompletedPromise = new Promise<void>(resolve => { firstWriteCompleted = resolve; });
+    let releaseDestroy: (() => void) | undefined;
+    let destroyStarted!: () => void;
+    const destroyStartedPromise = new Promise<void>(resolve => { destroyStarted = resolve; });
+    let errorEventEmitted = false;
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        callback();
+        firstWriteCompleted();
+      },
+      destroy(error, callback) {
+        if (error === failure) {
+          destroyStarted();
+          releaseDestroy = () => callback(error);
+          return;
+        }
+        callback(error);
+      },
+    });
+    output.once("error", () => { errorEventEmitted = true; });
+    const writer = createBufferedGzipTextWriter(output, 1);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await writer.emit("first table DDL");
+      await firstWriteCompletedPromise;
+
+      output.destroy(failure);
+      await destroyStartedPromise;
+      expect(output.destroyed).toBe(true);
+      expect(output.closed).toBe(false);
+      expect(output.errored).toBe(failure);
+
+      const failedEmit = writer.emit("next table DDL without COPY");
+      expect(errorEventEmitted).toBe(false);
+      await expect(Promise.race([
+        failedEmit,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("writer did not surface ENOSPC before error")), 500);
+        }),
+      ])).rejects.toBe(failure);
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+
+      releaseDestroy?.();
+      releaseDestroy = undefined;
+      const abortCompleted = writer.abort().then(() => true);
+      await expect(Promise.race([
+        abortCompleted,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("writer abort did not finish after ENOSPC")), 500);
+        }),
+      ])).resolves.toBe(true);
+      expect(output.destroyed).toBe(true);
+    } finally {
+      if (timer) clearTimeout(timer);
+      releaseDestroy?.();
+      await writer.abort();
+    }
+  });
+
+  it("bounds DDL production while a Writable holds its callback, then resumes byte-exactly", async () => {
+    const compressedChunks: Buffer[] = [];
+    let releaseFirstWrite!: () => void;
+    let firstWriteStarted!: () => void;
+    const firstWriteStartedPromise = new Promise<void>(resolve => { firstWriteStarted = resolve; });
+    let isFirstWrite = true;
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk, _encoding, callback) {
+        compressedChunks.push(Buffer.from(chunk));
+        if (isFirstWrite) {
+          isFirstWrite = false;
+          releaseFirstWrite = callback;
+          firstWriteStarted();
+        } else {
+          callback();
+        }
+      },
+    });
+    const writer = createBufferedGzipTextWriter(output, 4096);
+    const ddlLines = Array.from({ length: 8192 }, (_, index) => (
+      `CREATE TABLE synthetic_${index}_${(index * 2654435761 >>> 0).toString(36)} (${"x".repeat(64)});`
+    ));
+    let produced = 0;
+    const producer = (async () => {
+      for (const line of ddlLines) {
+        await writer.emit(line);
+        produced++;
+      }
+    })();
+
+    await firstWriteStartedPromise;
+    await new Promise(resolve => setImmediate(resolve));
+    const producedWhileBlocked = produced;
+    releaseFirstWrite();
+    await producer;
+    await writer.close();
+
+    expect(producedWhileBlocked).toBeLessThan(ddlLines.length);
+    expect(producedWhileBlocked * 120).toBeLessThan(256 * 1024);
+    const expected = ddlLines.join("\n");
+    expect(gunzipSync(Buffer.concat(compressedChunks)).toString("utf8")).toBe(expected);
+    expect(produced).toBe(ddlLines.length);
+  });
 });
 
 describe("runDatabaseBackup", () => {
@@ -73,6 +367,201 @@ describe("runDatabaseBackup", () => {
   beforeEach(async ({ skip }) => {
     const result = await (support ??= getEmbeddedPostgresTestSupport());
     if (!result.supported) skip(result.reason ?? "Embedded PostgreSQL is not supported");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("keeps auto INSERT and COPY output byte-compatible without an intermediate SQL file", async () => {
+    let source: ReturnType<typeof postgres> | undefined;
+    const backupTime = new Date("2026-06-07T08:09:10.000Z");
+    let observations = 0;
+    let intermediateSqlObserved = false;
+    let poll: ReturnType<typeof setInterval> | undefined;
+    try {
+      const clusterConnectionString = await createTempDatabase();
+      const connectionString = await createSiblingDatabase(
+        clusterConnectionString,
+        `paperclip_stream_backup_source_${randomUUID().replaceAll("-", "")}`,
+      );
+      const backupDir = createTempDir("stream-backup-compat-");
+      source = postgres(connectionString, { max: 1, onnotice: () => {} });
+      await source.unsafe(`
+        CREATE SCHEMA cmp_stream;
+        CREATE TABLE cmp_stream.a_nullified (value text);
+        CREATE TABLE cmp_stream.z_copied (value text);
+        INSERT INTO cmp_stream.a_nullified VALUES ('redacted source value');
+        INSERT INTO cmp_stream.z_copied VALUES ('COPY preserve π');
+      `);
+      vi.setSystemTime(backupTime);
+      poll = setInterval(() => {
+        observations++;
+        if (fs.readdirSync(backupDir).some(name => name.endsWith(".sql") && !name.endsWith(".sql.gz"))) {
+          intermediateSqlObserved = true;
+        }
+      }, 0);
+      const backup = await runDatabaseBackup({
+        connectionString,
+        backupDir,
+        backupEngine: "auto",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        nullifyColumns: { "cmp_stream.a_nullified": ["value"] },
+      });
+      clearInterval(poll);
+      poll = undefined;
+
+      const actualSql = gunzipSync(fs.readFileSync(backup.backupFile)).toString("utf8");
+      const marker = "-- paperclip statement breakpoint 69f6f3f1-42fd-46a6-bf17-d1d85f8f3900";
+      // Fixed-time SQL fixture pinned to the baseline generator output at
+      // 02bb481933777154e5adb3dd6cca063881a09b38.
+      const expectedPrefix = [
+        "-- Paperclip database backup",
+        "-- Created: 2026-06-07T08:09:10.000Z",
+        "",
+        "BEGIN;",
+        marker,
+        "SET LOCAL session_replication_role = replica;",
+        marker,
+        "SET LOCAL client_min_messages = warning;",
+        marker,
+        "SET LOCAL check_function_bodies = false;",
+        marker,
+        "",
+        "-- Schemas",
+        'CREATE SCHEMA IF NOT EXISTS "cmp_stream";',
+        marker,
+        "",
+        "-- Table: cmp_stream.a_nullified",
+        'DROP TABLE IF EXISTS "cmp_stream"."a_nullified" CASCADE;',
+        marker,
+        'CREATE TABLE "cmp_stream"."a_nullified" (',
+        '  "value" text',
+        ");",
+        marker,
+        "",
+        "-- Table: cmp_stream.z_copied",
+        'DROP TABLE IF EXISTS "cmp_stream"."z_copied" CASCADE;',
+        marker,
+        'CREATE TABLE "cmp_stream"."z_copied" (',
+        '  "value" text',
+        ");",
+        marker,
+        "",
+        "-- Data for: cmp_stream.a_nullified (1 rows)",
+        'INSERT INTO "cmp_stream"."a_nullified" ("value") VALUES (NULL);',
+        marker,
+        "",
+        "-- Data for: cmp_stream.z_copied (1 rows)",
+        'COPY "cmp_stream"."z_copied" ("value") FROM stdin;',
+      ].join("\n");
+      const expectedSuffix = `\nCOPY preserve π\n\\.\n\n${marker}\n\nCOMMIT;\n${marker}\n`;
+
+      expect(actualSql).toBe(`${expectedPrefix}${expectedSuffix}`);
+      expect(actualSql).toContain('INSERT INTO "cmp_stream"."a_nullified" ("value") VALUES (NULL);');
+      expect(actualSql).toContain('COPY "cmp_stream"."z_copied" ("value") FROM stdin;\nCOPY preserve π\n\\.');
+      expect(observations).toBeGreaterThan(0);
+      expect(intermediateSqlObserved).toBe(false);
+      expect(fs.readdirSync(backupDir).some(name => name.endsWith(".sql") && !name.endsWith(".sql.gz"))).toBe(false);
+    } finally {
+      if (poll) clearInterval(poll);
+      vi.useRealTimers();
+      await source?.end();
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("returns a gzip output failure and releases the SQL connection before the first flush", async () => {
+    const backupTime = new Date("2026-06-07T08:09:10.000Z");
+    let restoreConnectSpy: (() => void) | undefined;
+    let releaseBackupClientEnd: (() => void) | undefined;
+    let markBackupClientEndStarted!: () => void;
+    let markBackupClientEndFinished!: () => void;
+    const backupClientEndStarted = new Promise<void>(resolve => { markBackupClientEndStarted = resolve; });
+    let backupClientEndFinished: Promise<void> | undefined;
+    let backupClientEndCompleted = false;
+    let backupClientEndCallStarted = false;
+    let forceCloseBackupClient: (() => Promise<void>) | undefined;
+    let backupPromise: ReturnType<typeof runDatabaseBackup> | undefined;
+    let backupSettled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("stream-output-error-");
+      const setup = postgres(connectionString, { max: 1, onnotice: () => {} });
+      try {
+        await setup.unsafe("CREATE TABLE public.stream_output_failure (value text)");
+      } finally {
+        await setup.end();
+      }
+
+      vi.setSystemTime(backupTime);
+      const pad = (value: number) => String(value).padStart(2, "0");
+      const timestamp = `${backupTime.getFullYear()}${pad(backupTime.getMonth() + 1)}${pad(backupTime.getDate())}`
+        + `-${pad(backupTime.getHours())}${pad(backupTime.getMinutes())}${pad(backupTime.getSeconds())}`;
+      const expectedTempPrefix = `.stream-output-error-${timestamp}.sql.gz.`;
+      const realCreateWriteStream = fs.createWriteStream;
+      const createWriteStreamSpy = vi.spyOn(fs, "createWriteStream").mockImplementation((...args) => {
+        const targetPath = String(args[0]);
+        if (path.basename(targetPath).startsWith(expectedTempPrefix) && targetPath.endsWith(".partial.gz")) {
+          // Simulate a directory replacing the temp target right as the stream opens (EISDIR).
+          return realCreateWriteStream(backupDir, { flags: "r+" });
+        }
+        return realCreateWriteStream(...args);
+      });
+      cleanups.push(() => createWriteStreamSpy.mockRestore());
+
+      const connectPostgres = postgresConnection.connectPostgres;
+      const connectSpy = vi.spyOn(postgresConnection, "connectPostgres").mockImplementation((...args) => {
+        const sql = connectPostgres(...args);
+        const end = sql.end.bind(sql);
+        forceCloseBackupClient = async () => { await end(); };
+        const endGate = new Promise<void>(resolve => { releaseBackupClientEnd = resolve; });
+        backupClientEndFinished = new Promise<void>(resolve => { markBackupClientEndFinished = resolve; });
+        sql.end = async (...endArgs) => {
+          backupClientEndCallStarted = true;
+          markBackupClientEndStarted();
+          await endGate;
+          try {
+            const result = await end(...endArgs);
+            backupClientEndCompleted = true;
+            return result;
+          } finally {
+            markBackupClientEndFinished();
+          }
+        };
+        return sql;
+      });
+      restoreConnectSpy = () => connectSpy.mockRestore();
+
+      backupPromise = runDatabaseBackup({
+        connectionString,
+        backupDir,
+        filenamePrefix: "stream-output-error",
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      void backupPromise.then(() => { backupSettled = true; }, () => { backupSettled = true; });
+      await Promise.race([
+        backupClientEndStarted,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("backup client did not reach closeSql")), 2_000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(backupSettled).toBe(false);
+      releaseBackupClientEnd?.();
+
+      const failure = await backupPromise.then(() => null, error => error);
+      expect(failure).toMatchObject({ code: "EISDIR" });
+      expect(backupClientEndCompleted).toBe(true);
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz") && !name.startsWith("."))).toEqual([]);
+    } finally {
+      releaseBackupClientEnd?.();
+      await backupPromise?.catch(() => {});
+      if (backupClientEndCallStarted) await backupClientEndFinished;
+      else await forceCloseBackupClient?.();
+      if (timer) clearTimeout(timer);
+      restoreConnectSpy?.();
+      vi.useRealTimers();
+    }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
@@ -101,6 +590,33 @@ describe("runDatabaseBackup", () => {
       expect(verified).toBe(1);
       expect(fs.readFileSync(history)).toEqual(historyBytes);
       expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz"))).toEqual(["paperclip-history.sql.gz"]);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects corrupt gzip and empty SQL archives without verifyBeforePrune or pruning", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("corrupt-pg-dump-");
+    const history = path.join(backupDir, "paperclip-history.sql.gz");
+    const historyBytes = gzipSync("SELECT 'history';");
+    fs.writeFileSync(history, historyBytes);
+    fs.utimesSync(history, new Date(0), new Date(0));
+    const executable = path.join(backupDir, "pg-dump-empty");
+    fs.writeFileSync(executable, "#!/bin/sh\nprintf '   \\n'\n", { mode: 0o700 });
+    const previous = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = executable;
+    try {
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        backupEngine: "pg_dump",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      })).rejects.toThrow(/empty or contains no SQL/i);
+      expect(fs.readFileSync(history)).toEqual(historyBytes);
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz") && !name.startsWith("."))).toEqual(["paperclip-history.sql.gz"]);
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".partial.gz"))).toEqual([]);
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
       else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
