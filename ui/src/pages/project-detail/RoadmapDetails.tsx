@@ -85,7 +85,7 @@ export function PlanHistory({ revisions, selected, records, tasks, agents, decis
   </section>;
 }
 
-export function RoadmapTask({ task, tasks, agents, spaces, open, close, hidePaths, origin }: TaskContext & {
+export function RoadmapTask({ task, tasks, agents, spaces, open, close, hidePaths, origin, manage }: TaskContext & {
   task: Issue; tasks: Map<string, Issue>; close: () => void; hidePaths: boolean;
 }) {
   const space = workspaceFor(task, spaces);
@@ -112,6 +112,11 @@ export function RoadmapTask({ task, tasks, agents, spaces, open, close, hidePath
     queryFn: ({ signal }) => workTimelineApi.get(task.companyId, { issueId: task.id }, { signal }),
     retry: false,
   });
+  const pause = useQuery({
+    queryKey: ["issues", "tree-control-state", task.id],
+    queryFn: () => issuesApi.getTreeControlState(task.id),
+    enabled: !!manage,
+  });
   const actors = new Map(timeline.data?.actors.map(actor => [actor.id, actor.name]));
   const spans = timeline.data?.spans.filter(span => span.issueId === task.id);
   const git = wsId && !ready.isError ? ready.data?.git : null;
@@ -134,10 +139,13 @@ export function RoadmapTask({ task, tasks, agents, spaces, open, close, hidePath
         <SheetDescription>Current task state · {origin(task) || "Project"}</SheetDescription>
       </SheetHeader>
       <div className="space-y-5 break-words px-4 pb-6 text-sm">
-        <div className="flex items-center justify-between"><IssueStatusBadge {...task} />
+        <div className="flex flex-wrap items-center justify-between gap-2"><IssueStatusBadge {...task} />
+          {manage && <Button size="sm" variant="outline" onClick={() => manage([task])}>Manage task</Button>}
           <Button size="sm" variant="outline" asChild><Link to={"/issues/" + (task.identifier ?? task.id)}>Open task</Link></Button>
         </div>
         <div className="space-y-1">
+          {pause.isError ? <p role="alert">Pause state unavailable.</p> : pause.data?.activePauseHold &&
+            <p className="font-semibold">{pause.data.activePauseHold.isRoot ? "Work paused" : "Work paused by parent"}</p>}
           <p>Assigned · {assignment(task, agents)}</p>
           <p>Run · {task.activeRun ? task.activeRun.status + " · " + agentName(task.activeRun.agentId, agents) : "No active run reported"}</p>
           {task.startedAt && <p>Started · {stamp(task.startedAt)}</p>}

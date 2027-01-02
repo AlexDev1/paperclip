@@ -21,6 +21,7 @@ import {
 } from "@paperclipai/db";
 import {
   ISSUE_STATUSES,
+  type CreateIssueTreeHold,
   type IssueStatus,
   type IssueTreeControlMode,
   type IssueTreeControlPreview,
@@ -36,6 +37,17 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { readRunCancellation } from "./run-cancellation.js";
+
+function assertReviewedScope(preview: IssueTreeControlPreview, expected: CreateIssueTreeHold["expectedScope"]) {
+  if (!expected) return;
+  const matches = (rows: { id: string }[], ids: string[]) => {
+    const accepted = new Set(ids);
+    return rows.length === accepted.size && rows.every(row => accepted.has(row.id));
+  };
+  if (!matches(preview.issues, expected.issueIds) || !matches(preview.activeRuns, expected.activeRunIds)) {
+    throw conflict("Tasks or active runs changed. Review the scope again.");
+  }
+}
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -779,6 +791,7 @@ export function issueTreeControlService(db: Db) {
     rootIssueId: string,
     input: {
       mode: IssueTreeControlMode;
+      expectedScope?: CreateIssueTreeHold["expectedScope"];
       reason?: string | null;
       releasePolicy?: IssueTreeHoldReleasePolicy | null;
       actor: ActorInput;
@@ -799,6 +812,11 @@ export function issueTreeControlService(db: Db) {
       mode: input.mode,
       releasePolicy: holdReleasePolicy,
     });
+
+    assertReviewedScope(holdPreview, input.expectedScope);
+    if (input.expectedScope && input.mode === "pause" && holdPreview.issues.find(i => i.id === rootIssueId)?.skipped) {
+      throw conflict("The root task can no longer be paused. Review the scope again.");
+    }
 
     if (input.mode === "resume") {
       const issueIds = [...new Set(holdPreview.issues.map((issue) => issue.id))];
@@ -1216,6 +1234,7 @@ export function issueTreeControlService(db: Db) {
       reason?: string | null;
       releasePolicy?: IssueTreeHoldReleasePolicy | null;
       metadata?: Record<string, unknown> | null;
+      expectedScope?: CreateIssueTreeHold["expectedScope"];
       actor: ActorInput;
     },
   ) {
@@ -1232,6 +1251,9 @@ export function issueTreeControlService(db: Db) {
       throw conflict("Issue tree hold is already released");
     }
 
+    if (input.expectedScope) {
+      assertReviewedScope(await preview(companyId, rootIssueId, { mode: "resume" }), input.expectedScope);
+    }
     const [updated] = await db.transaction(async tx => {
       await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
       return tx

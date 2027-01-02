@@ -174,6 +174,18 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
     ]);
     expect(preview.warnings.map((warning) => warning.code)).toContain("running_runs_present");
 
+    const expectedScope = {
+      issueIds: preview.issues.map(i => i.id),
+      activeRunIds: preview.activeRuns.map(r => r.id),
+    };
+    for (const stale of [{ ...expectedScope, issueIds: [rootIssueId] }, { ...expectedScope, activeRunIds: [] }]) {
+      await expect(svc.createHold(companyId, rootIssueId, {
+        mode: "pause", expectedScope: stale,
+        actor: { actorType: "user", actorId: "board-user", userId: "board-user" },
+      })).rejects.toMatchObject({ status: 409 });
+    }
+    expect(await svc.getActivePauseHoldGate(companyId, rootIssueId)).toBeNull();
+
     const [runningChildAfterPreview] = await db
       .select()
       .from(issues)
@@ -255,6 +267,7 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
     const svc = issueTreeControlService(db);
     const created = await svc.createHold(companyId, rootIssueId, {
       mode: "pause",
+      expectedScope: { issueIds: [rootIssueId], activeRunIds: [] },
       reason: "operator requested pause",
       actor: { actorType: "user", actorId: "board-user", userId: "board-user" },
     });
@@ -267,7 +280,17 @@ describeEmbeddedPostgres("issueTreeControlService", () => {
       skipped: false,
     });
 
+    await expect(svc.createHold(companyId, rootIssueId, {
+      mode: "pause", expectedScope: { issueIds: [rootIssueId], activeRunIds: [] },
+      actor: { actorType: "user", actorId: "board-user", userId: "board-user" },
+    })).rejects.toMatchObject({ status: 409 });
+    await expect(svc.releaseHold(companyId, rootIssueId, created.hold.id, {
+      expectedScope: { issueIds: [rootIssueId, randomUUID()], activeRunIds: [] },
+      actor: { actorType: "user", actorId: "board-user", userId: "board-user" },
+    })).rejects.toMatchObject({ status: 409 });
+    expect(await svc.getActivePauseHoldGate(companyId, rootIssueId)).not.toBeNull();
     const released = await svc.releaseHold(companyId, rootIssueId, created.hold.id, {
+      expectedScope: { issueIds: [rootIssueId], activeRunIds: [] },
       reason: "operator resumed",
       actor: { actorType: "user", actorId: "board-user", userId: "board-user" },
     });

@@ -22,9 +22,16 @@ export const previewIssueTreeControlSchema = z
 
 export type PreviewIssueTreeControl = z.infer<typeof previewIssueTreeControlSchema>;
 
+// Optional for existing clients. Roadmap confirms an exact set of tasks and runs.
+const expectedScopeSchema = z.object({
+  issueIds: z.array(z.string().guid()).min(1),
+  activeRunIds: z.array(z.string().guid()),
+}).strict();
+
 export const createIssueTreeHoldSchema = z
   .object({
     mode: issueTreeControlModeSchema,
+    expectedScope: expectedScopeSchema.optional(),
     reason: z.string().trim().min(1).max(1000).optional().nullable(),
     releasePolicy: issueTreeHoldReleasePolicySchema.optional().nullable(),
     metadata: z.record(z.string(), z.unknown()).optional().nullable(),
@@ -35,6 +42,7 @@ export type CreateIssueTreeHold = z.infer<typeof createIssueTreeHoldSchema>;
 
 export const releaseIssueTreeHoldSchema = z
   .object({
+    expectedScope: expectedScopeSchema.optional(),
     reason: z.string().trim().min(1).max(1000).optional().nullable(),
     releasePolicy: issueTreeHoldReleasePolicySchema.optional().nullable(),
     metadata: z.record(z.string(), z.unknown()).optional().nullable(),

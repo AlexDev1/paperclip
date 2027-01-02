@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ExecutionWorkspace, Issue, Project } from "@paperclipai/shared";
+import { buildOverview, type Grouping } from "./roadmap-overview";
 import { graphLevels, interval, legacyPlan, planMembership, progress, workspaceFor, workspaceIndex } from "./roadmap";
 
 function task(id: string, deps: string[] = [], extra: Partial<Issue> = {}) {
@@ -62,5 +63,68 @@ describe("project roadmap", () => {
     expect(interval(task("b", [], { startedAt, status: "done" }), 10)).toBeNull();
     expect(interval(task("c", [], { startedAt }), 10)).toEqual({ start: 2, end: 10 });
     expect(interval(task("d", [], { startedAt, completedAt: new Date(1) }), 10)).toBeNull();
+  });
+});
+
+describe("roadmap overview", () => {
+  function group(rows: Issue[], by: Grouping = "dependencies", plans: string[] = []) {
+    return buildOverview(rows, by, new Map(rows.map(t => [t.id, t])), new Set(plans), new Map());
+  }
+
+  it("connects forks in both directions, ranks distinct direct dependents and keeps closed bridges out", () => {
+    const rows = [
+      task("b", ["a", "a", "hidden"], { status: "blocked" }),
+      task("c", ["a", "done"]), task("a", ["done"], { status: "in_review" }),
+      task("d", ["done"]), task("done", [], { status: "done" }),
+      task("cancelled", ["a"], { status: "cancelled" }),
+      task("isolated", [], { blockedBy: [{ locked: true }] as unknown as Issue["blockedBy"] }),
+      task("loop1", ["loop2"]), task("loop2", ["loop1"]),
+    ];
+    const result = group(rows);
+    expect(result.groups).toHaveLength(2);
+    expect(result.groups[0].primary.id).toBe("a");
+    expect(result.groups[0].closed.map(t => t.id)).toEqual(["done"]);
+    expect(result.blockers[0]).toMatchObject({ task: { id: "a" }, count: 2 });
+    expect(result.singles.map(t => t.id).sort()).toEqual(["d", "isolated"]);
+    expect(result.closed).toHaveLength(2);
+    expect(result.groups.map(g => g.id)).toEqual(group([...rows].reverse()).groups.map(g => g.id));
+    expect(result.groups.flatMap(g => g.tasks)).toHaveLength(5);
+    expect(group([task("x", ["x"])]).blockers).toEqual([]);
+  });
+
+  it("groups by the nearest visible plan, parent tree, workspace or executing agent without dropping unknowns", () => {
+    const rows = [
+      task("parent", [], { status: "done" }), task("plan", [], { parentId: "parent" }),
+      task("a", [], { parentId: "plan", assigneeAgentId: "assigned",
+        activeRun: { agentId: "performer", status: "running" } as Issue["activeRun"] }),
+      task("b", [], { parentId: "missing", executionWorkspaceId: "hidden" }),
+    ];
+    const plans = group(rows, "plans", ["parent", "plan"]);
+    expect(plans.groups.find(g => g.id === "plan")?.tasks.map(t => t.id)).toEqual(["plan", "a"]);
+    expect(plans.groups.find(g => g.id === "none")?.tasks[0].id).toBe("b");
+    const parent = group(rows, "parents").groups.find(g => g.id === "parent")!;
+    expect(parent.tasks).toHaveLength(2);
+    expect(parent.closed).toHaveLength(1);
+    expect(group(rows, "agents").groups.map(g => g.id)).toContain("agent-performer");
+    expect(group(rows, "workspaces").groups.map(g => g.id)).toEqual(["none"]);
+    const loop = [task("z", [], { parentId: "y" }), task("y", [], { parentId: "z" })];
+    expect(group(loop, "parents").groups).toHaveLength(1);
+  });
+
+  it("keeps a project with 403 roots compact and bounds reads even for a deep parent chain", () => {
+    let reads = 0;
+    const rows = Array.from({ length: 587 }, (_, i) => ({
+      ...task(String(i), i < 403 ? [] : [String(i - 1)], { status: i < 395 ? "done" : "todo" }),
+      get parentId() {
+        if (++reads > 10 * 587) throw new Error("repeated ancestor walk");
+        return i < 586 ? String(i + 1) : null;
+      },
+    }));
+    const result = group(rows);
+    expect(result.groups).toHaveLength(1);
+    expect(result.singles).toHaveLength(7);
+    expect(result.closed).toHaveLength(395);
+    expect(group(rows, "parents").groups).toHaveLength(1);
+    expect(group(rows, "plans", ["586"]).groups[0].tasks).toHaveLength(192);
   });
 });

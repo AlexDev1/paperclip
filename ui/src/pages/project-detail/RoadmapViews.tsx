@@ -13,6 +13,7 @@ export type TaskContext = {
   spaces: Map<string, RoadmapWorkspace>;
   origin: (task: Issue) => string;
   open: (id: string) => void;
+  manage?: (tasks: Issue[]) => void;
 };
 
 export function ref(task: Issue) {
@@ -61,7 +62,38 @@ function TaskCard({ task, context }: { task: Issue; context: TaskContext }) {
   );
 }
 
+export const roadmapGrid = "grid grid-cols-1 gap-3 @xl:grid-cols-2 @4xl:grid-cols-3 @6xl:grid-cols-4";
+
+export function TaskGrid(props: ViewProps) {
+  return <div className={roadmapGrid}>
+    {props.tasks.map(task => <TaskCard key={task.id} task={task} context={props} />)}
+  </div>;
+}
+
 export function DependencyGraph(props: ViewProps) {
+  const { tasks } = props;
+  const { linked, singles } = useMemo(() => {
+    const ids = new Set(tasks.map(t => t.id));
+    const connected = new Set<string>();
+    for (const t of tasks) {
+      for (const edge of t.blockedBy ?? []) {
+        if ("locked" in edge || !ids.has(edge.id)) continue;
+        connected.add(t.id);
+        connected.add(edge.id);
+      }
+    }
+    return { linked: tasks.filter(t => connected.has(t.id)), singles: tasks.filter(t => !connected.has(t.id)) };
+  }, [tasks]);
+  return <div className="@container space-y-3">
+    {!!linked.length && <LinkedGraph {...props} tasks={linked} />}
+    {!!singles.length && <>
+      <h3 className="text-sm font-medium">No links in this view · {singles.length}</h3>
+      <TaskGrid {...props} tasks={singles} />
+    </>}
+  </div>;
+}
+
+function LinkedGraph(props: ViewProps) {
   const [zoom, setZoom] = useState(1);
   const { tasks } = props;
   const { levels, outgoing, hasCycle } = useMemo(() => graphLevels(tasks), [tasks]);
@@ -70,7 +102,7 @@ export function DependencyGraph(props: ViewProps) {
   const width = levels.length * 20;
   const positions = new Map<string, { x: number; y: number }>();
   levels.forEach((level, i) => level.forEach((task, j) => positions.set(task.id, {
-    x: 2 + i * 20, y: 4 + (height - 4 - level.length * 11) / 2 + j * 11,
+    x: 2 + i * 20, y: 4 + Math.min(11, (height - 4 - level.length * 11) / 2) + j * 11,
   })));
   const label = (i: number) => hasCycle && i === levels.length - 1 ? "Cycle or downstream" : "Level " + (i + 1);
   return <div>

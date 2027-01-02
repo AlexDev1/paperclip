@@ -115,6 +115,20 @@ tasks in the source project. A completed decomposition means task creation
 finished. Load current task status separately. Both views require access
 to the source and filter children by the caller's read access.
 
+## Review a task tree before pausing or resuming
+
+Board users can preview a tree with `POST /api/issues/{issueId}/tree-control/preview`
+and `mode` set to `pause` or `resume`. A pause covers descendants, including
+tasks outside the roadmap group. Review the full tree before confirming.
+For pause, post to `/api/issues/{issueId}/tree-holds`. For resume, release the
+selected root's hold at `/api/issues/{issueId}/tree-holds/{holdId}/release`.
+Both requests accept an optional `expectedScope` containing `issueIds` (all
+preview tasks, including skipped tasks) and `activeRunIds` (running and queued).
+If either set changed at recheck, the server returns 409 before applying that
+operation. Refresh the preview. Each root is applied separately. A pause
+also covers new descendants while active. Releasing it may restart interrupted
+work even without an explicit agent wake.
+
 ## Create Issue
 
 ```

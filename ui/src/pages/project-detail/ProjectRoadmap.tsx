@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ExecutionWorkspace, Issue, Project } from "@paperclipai/shared";
-import { ChartGantt, FileText, History, Table2, Workflow } from "lucide-react";
+import { ChartGantt, FileText, History, LayoutGrid, Table2, Workflow } from "lucide-react";
 import { useSearchParams, Link } from "@/lib/router";
+import { accessApi } from "@/api/access";
+import { authApi } from "@/api/auth";
 import { agentsApi } from "@/api/agents";
 import { issuesApi } from "@/api/issues";
 import { useManagedSandboxOnly } from "@/hooks/useManagedSandboxOnly";
@@ -17,8 +19,11 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { DependencyGraph, RoadmapRows, agentName, assignment, ref } from "./RoadmapViews";
 import { Choice, PlanHistory, RoadmapTask } from "./RoadmapDetails";
 import { legacyPlan, planMembership, progress, workspaceFor, workspaceIndex } from "./roadmap";
+import { buildOverview, groupings, isOpen, type Grouping } from "./roadmap-overview";
+import { RoadmapOverview, groupName } from "./RoadmapOverview";
+import { RoadmapActions } from "./RoadmapActions";
 
-const views = [["graph", "Graph", Workflow], ["gantt", "Gantt", ChartGantt], ["table", "Table", Table2]] as const;
+const views = [["overview", "Overview", LayoutGrid], ["graph", "Graph", Workflow], ["gantt", "Gantt", ChartGantt], ["table", "Table", Table2]] as const;
 const emptyTasks: Issue[] = [];
 
 export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceEnabled }: {
@@ -42,7 +47,18 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
   const [workspace, setWorkspace] = useState("all");
   const [history, setHistory] = useState(false);
   const clear = () => { setQuery(""); setStatus("all"); setAgent("all"); setWorkspace("all"); };
-  const mode = views.find(([id]) => id === params.get("view"))?.[0] ?? "graph";
+  const [selection, setSelection] = useState<{ tasks: Issue[]; group: Issue[] } | null>(null);
+  const [includeClosed, setIncludeClosed] = useState(false);
+  const groupBy = Object.keys(groupings).find(key => key === params.get("groupBy")) as Grouping | undefined;
+  const by = groupBy ?? "dependencies";
+  const groupKey = params.get("group");
+  const mode = views.find(([id]) => id === params.get("view"))?.[0] ?? (params.has("plan") || groupKey ? "graph" : "overview");
+  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const board = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: !!session.data?.user?.id,
+  });
+  const canManage = !!session.data?.user?.id && !board.isError && board.data?.companyIds?.includes(companyId);
   const { hideHostPaths } = useManagedSandboxOnly();
   const projectKey = queryKeys.issues.listByProject(companyId, projectId);
   const filters = { projectId, includeRoutineExecutions: true, includeAgentCreatedTasks: true };
@@ -104,7 +120,14 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
   const membership = useMemo(() => planMembership(records ?? [], revisionId), [records, revisionId]);
   const scoped = useMemo(() => !selected ? all : !source ? [] : all.filter(t => t.id !== source.id &&
     (membership.has(t.id) || (!revisionId && t.parentId === source.id))), [all, selected, source, membership, revisionId]);
-  const summary = progress(scoped);
+  const planIds = useMemo(() => new Set(plans.map(t => t.id)), [plans]);
+  // Keep the focused group stable while narrowing the search within it.
+  const focused = useMemo(() => {
+    if (!groupKey) return undefined;
+    return buildOverview(scoped, by, tasks, planIds, spaces).groups.find(g => g.tasks.some(t => t.id === groupKey));
+  }, [scoped, by, tasks, planIds, spaces, groupKey]);
+  const scope = useMemo(() => focused ? [...focused.tasks, ...focused.closed] : scoped, [focused, scoped]);
+  const summary = progress(scope);
   const facets = useMemo(() => {
     const assigned = new Set<string>(), running = new Set<string>(), statuses = new Set<string>();
     const used = new Map<string, number>();
@@ -122,7 +145,7 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
   }, [scoped, spaces]);
   const filtered = useMemo(() => {
     const search = query.trim().toLowerCase();
-    return scoped.filter(t => {
+    return scope.filter(t => {
       const ws = workspaceFor(t, spaces);
       return (status === "all" || status === t.status)
         && (agent === "all" || agent === t.assigneeAgentId || (t.activeRun?.status === "running" && t.activeRun.agentId === agent))
@@ -130,7 +153,10 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
         && (!search || [ref(t), t.title, assignment(t, agents), t.activeRun && agentName(t.activeRun.agentId, agents),
           ws?.branch, ws?.name, ws?.path].join(" ").toLowerCase().includes(search));
     });
-  }, [query, scoped, status, agent, workspace, agents, spaces]);
+  }, [query, scope, status, agent, workspace, agents, spaces]);
+  const overview = useMemo(() => buildOverview(filtered, by, tasks, planIds, spaces), [filtered, by, tasks, planIds, spaces]);
+  const revealClosed = !!query.trim() || status === "done" || status === "cancelled";
+  const showAll = includeClosed || revealClosed || !overview.open.length || (!!selected && !groupKey);
   const task = tasks.get(params.get("task") ?? "");
   const origin = (t: Issue) => {
     if (!source) return "";
@@ -139,9 +165,15 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
     return t.parentId === source.id ? "Linked subtask" : "";
   };
   const context = { agents, spaces, origin, open: (id: string) => set({ task: id }) };
-  const selectPlan = (id: string | null) => {
-    set({ plan: id, revision: null, task: null });
-    setHistory(false);
+  const manage = canManage ? (rows: Issue[]) => {
+    const group = rows.length === 1 ? overview.groups.find(g => g.tasks.some(t => t.id === rows[0]!.id)) : undefined;
+    setSelection({ tasks: rows, group: group?.tasks ?? rows });
+  } : undefined;
+  const back = () => set({ group: null, view: "overview" });
+  const selectPlan = (id: string | null, showHistory = false) => {
+    set({ plan: id, revision: null, task: null, group: null, view: id ? "graph" : "overview" });
+    setHistory(showHistory);
+    setIncludeClosed(false);
     clear();
   };
   if (list.isError) return <div role="alert">Could not load project tasks. <Button variant="outline" onClick={() => list.refetch()}>Retry</Button></div>;
@@ -192,7 +224,7 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
       {spaces.size > 0 && <div className="space-y-1">
         <h3 className="text-xs font-medium text-muted-foreground">Workspaces · Open tasks in view</h3>
         <div className="flex gap-1 overflow-auto xl:max-h-60 xl:flex-col">
-          {[...spaces.values()].map(ws => <Button key={ws.id} size="sm" variant={workspace === ws.id ? "secondary" : "ghost"}
+          {[...spaces.values()].sort((a, b) => (facets.used.get(b.id) ?? 0) - (facets.used.get(a.id) ?? 0)).map(ws => <Button key={ws.id} size="sm" variant={workspace === ws.id ? "secondary" : "ghost"}
             className="justify-start" aria-pressed={workspace === ws.id} title={ws.branch ?? ws.name}
             onClick={() => setWorkspace(workspace === ws.id ? "all" : ws.id)}>
             <span className="truncate">{ws.name}{ws.archived && " · Archived"}</span>
@@ -226,25 +258,32 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
           ? <p key={r.id}>r{r.revisionNumber} · {decisions.get(r.id)} · Task creation unconfirmed</p> : null)}
         {revisionId ? <div className="flex flex-wrap items-center gap-2">
           {revision && <span>r{revision.revisionNumber} · Current task states</span>}
-          <Button variant="outline" size="xs" onClick={() => set({ revision: null })}>All plan tasks</Button>
+          <Button variant="outline" size="xs" onClick={() => set({ revision: null, group: null })}>All plan tasks</Button>
         </div> : <p className="text-xs text-muted-foreground">All revisions and directly linked subtasks · Current task states</p>}
         {(plan.isError || versions.isError || members.isError || plan.data === null) &&
           <p role="alert">Plan data incomplete. <button className="underline" onClick={() => { void plan.refetch(); void versions.refetch(); void members.refetch(); }}>Retry</button></p>}
         {history && !loadingPlan && (!revisionId || revision) && <PlanHistory key={planId} revisions={revisions} selected={revision} decisions={decisions} records={records ?? []} tasks={tasks} agents={agents}
-          select={revision => { set({ revision }); clear(); }} />}
+          select={revision => { set({ revision, group: null }); clear(); }} />}
       </div>}
       {source && !planId && documents.isSuccess && <details><summary>Legacy plan · No saved revisions</summary>
         <pre className="whitespace-pre-wrap text-sm">{legacyPlan(source)}</pre></details>}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex rounded-lg bg-muted p-1">
+        <div className="flex max-w-full flex-wrap rounded-lg bg-muted p-1">
           {views.map(([id, text, Icon]) => <Button key={id} size="sm" variant={mode === id ? "outline" : "ghost"}
-            aria-pressed={mode === id} onClick={() => set({ view: id })}><Icon />{text}</Button>)}
+            aria-pressed={mode === id} onClick={() => id === "overview" ? back() : set({ view: id })}><Icon />{text}</Button>)}
         </div>
         <Input aria-label="Search tasks, branches or agents" className="min-w-36 flex-1" placeholder="Task, branch or agent" value={query} onChange={e => setQuery(e.target.value)} />
         <Choice label="Task status" value={status} onChange={setStatus} options={[["all", "All statuses"],
           ...[...facets.statuses].map((s): [string, string] => [s, s.replaceAll("_", " ")])]} />
       </div>
-      {hasFilters && <div className="flex items-center gap-2 text-xs">{filtered.length} of {scoped.length} tasks
+      {groupKey && <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" onClick={back}>Back to overview</Button>
+        {focused && <strong className="min-w-0 flex-1 truncate text-sm">{groupName(focused, by, context)}</strong>}
+        {focused && manage && !!overview.open.length &&
+          <Button size="sm" variant="outline" onClick={() => manage(overview.open)}>Manage group · {overview.open.length}</Button>}
+      </div>}
+      {board.isError && <p role="alert">Task controls unavailable. Could not verify board access.</p>}
+      {hasFilters && <div className="flex items-center gap-2 text-xs">{filtered.length} of {scope.length} tasks
         <Button size="xs" variant="outline" onClick={clear}>Clear filters</Button>
       </div>}
       {loadingPlan ? <p role="status">Loading plan…</p>
@@ -252,11 +291,23 @@ export function ProjectRoadmap({ project, workspaces, workspaceError, workspaceE
         : planId && revisionId && !revision ? <p role="alert">Revision unavailable.</p>
         : revisionId && members.isError ? <p>Task membership unavailable.</p>
         : revisionId && !activeRevision ? <p>No recorded task membership for this revision.</p>
+        : groupKey && !focused ? <p role="status">This group has changed or is no longer open.</p>
         : !filtered.length ? <p className="text-muted-foreground">{hasFilters ? "No matching tasks." : "No visible tasks in this selection."}</p>
-        : mode === "graph" ? <DependencyGraph tasks={filtered} {...context} />
+        : mode === "overview" ? <RoadmapOverview data={overview} by={by} change={groupBy => set({ groupBy, group: null })}
+            focus={t => { setIncludeClosed(false); set({ group: t.id, view: "graph" }); }}
+            selectPlan={id => selectPlan(id, true)} documents={modern} context={{ ...context, manage }} revealClosed={revealClosed} />
+        : mode === "graph" ? <>
+            {!!overview.closed.length && !!overview.open.length && !revealClosed && (!selected || groupKey) &&
+              <Button variant="outline" size="sm" aria-pressed={includeClosed} onClick={() => setIncludeClosed(!includeClosed)}>
+                {includeClosed ? "Hide" : "Show"} completed and cancelled · {overview.closed.length}
+              </Button>}
+            <DependencyGraph tasks={showAll ? filtered : overview.open} {...context} />
+          </>
         : <RoadmapRows tasks={filtered} {...context} gantt={mode === "gantt"} targetDate={project.targetDate} now={list.dataUpdatedAt} />}
     </div>
     {task && <RoadmapTask key={task.id} task={task} tasks={tasks} {...context} close={() => set({ task: null })}
-      hidePaths={hideHostPaths} />}
+      hidePaths={hideHostPaths} manage={manage} />}
+    {selection && canManage && selection.tasks[0]?.projectId === projectId && selection.tasks[0].companyId === companyId &&
+      <RoadmapActions {...selection} projectTasks={tasks} close={() => setSelection(null)} />}
   </div>;
 }
